@@ -20,6 +20,13 @@
   </select>
   <button type="submit">Apply</button>
 </form>
+{% if week_reviews %}
+  <section class="week-reviews" aria-label="Schedule reviews for this week">
+    {% for review in week_reviews %}
+      <a href="{{ review.resume_url }}">Continue review · {{ review.target.name }} · {{ review.review_plays.0.occurrence.display_label }} · {{ review.review_plays|length }} showing{{ review.review_plays|length|pluralize }}</a>
+    {% endfor %}
+  </section>
+{% endif %}
 {% if alerts %}<aside class="alerts"><h2>Warnings</h2>{% for alert in alerts %}<p>{{ alert }}</p>{% endfor %}</aside>{% endif %}
 <div class="week-scroll" role="region" aria-label="Weekly schedule" tabindex="0">
 <div class="calendar-grid week-grid">
@@ -32,7 +39,11 @@
             <span class="week-block-time">{% if item.start|date:'Hi' == '0000' and item.end|date:'Hi' == '0000' %}All day{% else %}{{ item.start|date:'g:i a' }} - {{ item.end|date:'g:i a' }}{% endif %}</span>
             <strong>{{ o.display_label }}</strong>
             <span><span class="schedule-context">{{ o.schedule_context }}</span> {{ o.get_item_type_display }}</span>
-            <span class="small">Preparation: {{ o.readiness.label }}</span><a href="{% url 'occurrence-workbench' o.pk %}">Review item</a>
+            {% for state in o.video_states %}<span class="small">{{ state }}</span>
+            {% empty %}
+              <span class="small">{% if o.readiness.complete %}{{ o.readiness.label }}{% elif o.asset_id %}Video selected · preparation unconfirmed{% elif o.episode_id %}Choose a video{% else %}{{ o.readiness.label }}{% endif %}</span>
+            {% endfor %}
+            <a href="{% url 'occurrence-workbench' o.pk %}">Review item</a>
           </article>{% endwith %}
         {% else %}
           <article class="capacity-block {{ item.status }}">

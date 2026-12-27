@@ -4,6 +4,31 @@
   const stationSelect = document.getElementById('id_active_station');
   const pageStation = stationSelect ? stationSelect.value : '';
   const staleNotice = document.getElementById('stale-workspace-notice');
+  let review = document.querySelector('[data-waiting-for][data-review]');
+  let edited = false;
+  if (review) review.addEventListener('input', () => { edited = true; });
+  function canUpdateReview() {
+    return review && !edited && !workspaceStale && !document.hidden &&
+      !review.querySelector('details[open]') && !review.contains(document.activeElement);
+  }
+  async function updateReview() {
+    const response = await fetch('/schedule/publish/?batch=' + encodeURIComponent(review.dataset.review),
+                                 {cache: 'no-store'});
+    if (!response.ok || !canUpdateReview()) return;
+    const page = new DOMParser().parseFromString(await response.text(), 'text/html');
+    const next = page.getElementById(review.id);
+    if (!next || !canUpdateReview()) return;
+    const origin = next.querySelector('[name="originating_station"]');
+    if (pageStation && origin && origin.value !== pageStation) {
+      blockStaleWorkspace();
+      return;
+    }
+    review.replaceWith(next);
+    review = next.hasAttribute('data-waiting-for') ? next : null;
+    if (review) review.addEventListener('input', () => { edited = true; });
+    const notice = document.querySelector('[data-review-update]');
+    if (notice) notice.textContent = 'Review updated. ' + (next.querySelector('.review-step p')?.textContent || '');
+  }
   const labels = {queued: 'Queued', pending: 'Queued', encoding: 'Encoding', validating: 'Validating', transferring: 'Transferring', verifying: 'Verifying', ready: 'Ready', blocked: 'Needs attention', failed: 'Needs attention'};
   let inFlight = false, workspaceStale = false;
   function blockStaleWorkspace() {
@@ -27,7 +52,8 @@
     if (inFlight || document.hidden || workspaceStale) return;
     inFlight = true;
     try {
-      const response = await fetch('/media/status/', {headers: {Accept: 'application/json'}, cache: 'no-store'});
+      const endpoint = '/media/status/' + (review ? '?review=' + encodeURIComponent(review.dataset.review) : '');
+      const response = await fetch(endpoint, {headers: {Accept: 'application/json'}, cache: 'no-store'});
       if (!response.ok) throw new Error('Queue unavailable');
       const data = await response.json(), counts = data.counts || {};
       if (pageStation && String(data.station_id || '') !== pageStation) {
@@ -44,6 +70,10 @@
       document.querySelectorAll('[data-queue-count="attention"]').forEach(node => setCount(node, attention));
       for (const [key, value] of Object.entries(counts)) document.querySelectorAll(`[data-queue-count="${key}"]`).forEach(node => setCount(node, value || 0));
       for (const item of data.items || []) {
+        if (review) {
+          const state = review.querySelector('[data-preparation="' + item.id + '"]');
+          if (state) state.textContent = labels[item.state] || 'Needs attention';
+        }
         const row = document.getElementById(`item-${item.id}`);
         if (!row) continue;
         const status = row.querySelector('[data-item-status]');
@@ -54,6 +84,12 @@
         if (progress) progress.hidden = !['encoding', 'validating', 'transferring', 'verifying'].includes(item.state);
         const retry = row.querySelector('[data-item-retry]');
         if (retry) retry.hidden = !['blocked', 'failed'].includes(item.state);
+      }
+      if (canUpdateReview() &&
+          (review.dataset.waitingFor === 'comparison' ? data.review_busy === false :
+            data.review_ready === true || (typeof data.review_waiting_key === 'string' &&
+              review.dataset.waitingKey !== data.review_waiting_key))) {
+        await updateReview();
       }
       for (const publication of data.publications || []) {
         const card = document.getElementById(`publication-${publication.id}`);

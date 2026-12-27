@@ -218,12 +218,21 @@ def confirm_schedule_preparation(target, selections, reviewed_snapshot, *, actor
 
 
 def publication_readiness(batch):
-    choices = list(batch.cycle_selections.select_related("asset", "assignment__episode", "preparation_item"))
+    choices = list(batch.cycle_selections.select_related("asset", "assignment__episode", "preparation_item").order_by("pk"))
     waiting = [choice for choice in choices if not schedule_ready_binding(choice.asset, batch.target)]
+    states = []
     for choice in waiting:
-        choice.current_job = choice.asset.preparation_batch_items.filter(batch__target=batch.target).order_by("-pk").first()
+        choice.current_job = (choice.asset.preparation_batch_items.filter(
+            batch__target=batch.target, batch__removed_from_list=False,
+        ).exclude(batch__status__in=("draft", "cancelled", "in_progress")).order_by("-pk").first())
+        job = choice.current_job
+        choice.running = bool(job and job.approval_1_status != "stale" and job.execution_status in {
+            "pending", "encoding", "validating", "transferring", "verifying",
+        })
+        states.append([choice.pk, job.pk if job else None, choice.running])
     return {"label": "Waiting for media" if waiting else "Media ready" if choices else "Selected changes",
-        "waiting": waiting, "ready": not waiting}
+        "waiting": waiting, "ready": not waiting, "running": bool(waiting) and all(c.running for c in waiting),
+        "waiting_key": canonical_hash(states) if states else ""}
 
 
 def _choices_from_ids(ids, asset_ids, *, station=None):

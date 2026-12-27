@@ -17,6 +17,35 @@ from .publication_review import publication_review
 UNSUPPORTED_TYPES = {"live"}
 
 
+def pending_reviews(station, plays):
+    """Index the latest resumable review per play and device, for Work and Schedule."""
+    from django.db.models import Prefetch
+    from django.urls import reverse
+
+    from .models import OccurrenceRevisionSelection, PublicationJob
+
+    by_play = {}
+    if not station or not plays:
+        return by_play
+    selections = OccurrenceRevisionSelection.objects.select_related("occurrence").order_by("occurrence__starts_at")
+    jobs = PublicationJob.objects.filter(status__in=("queued", "running"))
+    batches = (SchedulePublicationBatch.objects.filter(
+        target__station=station, workflow_mode="selected_changes", reconciliation_mode="preserve",
+        occurrence_selections__occurrence_id__in=[play.pk for play in plays], guided_delivery__isnull=True,
+    ).exclude(status__in=("verified", "cancelled")).select_related("target").prefetch_related(
+        Prefetch("occurrence_selections", queryset=selections, to_attr="review_plays"),
+        Prefetch("jobs", queryset=jobs, to_attr="active_jobs"),
+    ).distinct().order_by("-pk"))
+    for batch in batches:
+        if any(s.occurrence.station_id != station.pk or s.occurrence_revision != s.occurrence.revision
+               for s in batch.review_plays):
+            continue
+        batch.resume_url = reverse("schedule-publish") + f"?batch={batch.pk}"
+        for selection in batch.review_plays:
+            by_play.setdefault(selection.occurrence_id, {}).setdefault(batch.target_id, batch)
+    return by_play
+
+
 def station_zone(station):
     try:
         return ZoneInfo(station.timezone)
@@ -80,9 +109,10 @@ def review_issues(preview, *, target, configured):
             elif reason == "verified media transfer is missing":
                 key = ("transfer", play.asset_id)
                 label = play.asset.file_name
-                job = play.asset.preparation_batch_items.filter(batch__target=target).order_by("-pk").first()
+                job = (play.asset.preparation_batch_items.filter(batch__target=target, batch__removed_from_list=False)
+                       .exclude(batch__status__in=("draft", "cancelled", "in_progress")).order_by("-pk").first())
                 if job:
-                    url = reverse("media-queue") + f"#item-{job.pk}"
+                    url = reverse("media-queue") + f"?batch={job.batch_id}#item-{job.pk}"
                     action = "Check preparation"
                 elif not configured:
                     url = reverse("device-settings", args=[target.pk])

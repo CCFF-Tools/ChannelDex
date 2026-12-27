@@ -8,7 +8,11 @@ from django.template.loader import render_to_string
 from django.test import TestCase
 from django.utils import timezone
 
-from pubtv.operations.automation import canonical_hash, settings_record_snapshot
+from pubtv.operations.automation import (
+    canonical_hash,
+    process_due_job_state,
+    settings_record_snapshot,
+)
 from pubtv.operations.models import (
     ArtifactRevision,
     ControllerSnapshot,
@@ -16,6 +20,8 @@ from pubtv.operations.models import (
     Episode,
     GuidedEpisodeDelivery,
     MediaAsset,
+    MediaBinding,
+    MediaInspection,
     Occurrence,
     PublicationJob,
     ResearchGate,
@@ -70,6 +76,129 @@ class PublicationReviewUXTests(TestCase):
             operation="delete", source_bin_slot=1, source_bin_record_hash="a" * 64,
         )
         return batch
+
+    def _new_comparison(self):
+        current = self._settings()
+        asset = MediaAsset.objects.create(station=self.station, episode=self.episode, file_name="news.mpg")
+        inspection = MediaInspection.objects.create(asset=asset, target=self.device, file_size=4,
+            media_hash="a" * 64, status="passed", local_path="news.mpg")
+        MediaBinding.objects.create(asset=asset, target=self.device, binding_type="encoded",
+            verification_basis="locally_verified", local_inspection=inspection, external_reference="news.mpg")
+        self.occurrence.asset = asset
+        self.occurrence.starts_at = (timezone.now() + timedelta(days=4)).replace(hour=16, minute=0)
+        self.occurrence.save()
+        self.occurrence.refresh_from_db()
+        batch = SchedulePublicationBatch.objects.create(target=self.device)
+        batch.occurrence_selections.create(occurrence=self.occurrence, occurrence_revision=self.occurrence.revision)
+        response = self._focused(batch, "compare")
+        self.assertContains(response, "Compare with device schedule")
+        self.assertNotContains(response, 'value="generate_nmg"')
+        self.assertNotContains(response, "Approve reviewed changes")
+        params = {"action": "compare_schedule", "batch": batch.pk,
+                  "comparison_token": response.context["publication_cards"][0]["comparison_token"]}
+        return batch, current, params
+
+    def test_one_comparison_request_reads_once_and_stops_before_approval(self):
+        self.station.auto_pull_controller_schedule = False
+        self.station.save()
+        batch, current, params = self._new_comparison()
+        self.client.post("/schedule/publish/", {**params, "comparison_token": "invalid"})
+        self.assertFalse(PublicationJob.objects.exists())
+        for _ in range(2):
+            self.client.post("/schedule/publish/", params)
+        job = batch.jobs.get()
+        self.assertContains(self._focused(batch, "refresh"), 'data-waiting-for="comparison"')
+        self.assertTrue(self.client.get(f"/media/status/?review={batch.pk}").json()["review_busy"])
+        with (patch("pubtv.operations.automation.generate_nmg_artifact",
+                    side_effect=lambda b: self._artifact(b, current, "nmg")),
+              patch("pubtv.operations.publication_review.pull_current_controller_schedule",
+                    side_effect=lambda b, **kwargs: self._snapshot(b, current)) as pull,
+              patch("pubtv.operations.automation.generate_bin_artifact",
+                    side_effect=lambda b: self._artifact(b, current, "bin", source=b.artifact_revisions.get()))):
+            done = process_due_job_state(job)
+            self.assertEqual(done.status, "succeeded", done.error)
+            process_due_job_state(job)
+            pull.assert_called_once()
+            self.assertFalse(pull.call_args.kwargs["automatic"])
+        self.client.post("/schedule/publish/", params)
+        self.assertEqual(batch.jobs.count(), 1)
+        self.assertFalse(self.client.get(f"/media/status/?review={batch.pk}").json()["review_busy"])
+        batch.refresh_from_db()
+        self.assertEqual(batch.approval_2_status, "pending")
+        self.assertFalse(batch.delivery_operations.exists())
+        self.assertEqual(batch.artifact_revisions.count(), 2)
+
+    def test_failed_local_attempt_requires_a_new_comparison_request(self):
+        batch, _current, params = self._new_comparison()
+        self.client.post("/schedule/publish/", params)
+        with patch("pubtv.operations.automation.generate_nmg_artifact", side_effect=ValueError("Changed file")):
+            self.assertEqual(process_due_job_state(batch.jobs.get()).status, "failed")
+        self.client.post("/schedule/publish/", params)
+        self.assertEqual(batch.jobs.count(), 1)
+        retry = self._focused(batch, "compare").context["publication_cards"][0]["comparison_token"]
+        self.client.post("/schedule/publish/", {**params, "comparison_token": retry})
+        self.assertEqual(batch.jobs.filter(status="queued").count(), 1)
+
+    def test_comparison_rechecks_the_chosen_device_and_plays_before_worker_reads(self):
+        batch, current, params = self._new_comparison()
+        self.client.post("/schedule/publish/", params)
+        current.host = "different.test"
+        current.save()
+        with patch("pubtv.operations.publication_review.pull_current_controller_schedule") as pull:
+            job = process_due_job_state(batch.jobs.get())
+            self.assertEqual(job.status, "failed")
+            pull.assert_not_called()
+        self.client.post("/schedule/publish/", params)
+        self.assertEqual(batch.jobs.count(), 1)
+        self.assertFalse(batch.artifact_revisions.exists())
+        self.assertFalse(batch.delivery_operations.exists())
+
+    def test_failed_comparison_preserves_local_file_and_offers_device_retry(self):
+        batch, current, params = self._new_comparison()
+        self.client.post("/schedule/publish/", params)
+        with (patch("pubtv.operations.automation.generate_nmg_artifact",
+                    side_effect=lambda b: self._artifact(b, current, "nmg")),
+              patch("pubtv.operations.publication_review.pull_current_controller_schedule",
+                    side_effect=OSError("offline"))):
+            job = process_due_job_state(batch.jobs.get())
+        self.assertEqual(job.status, "failed")
+        self.assertEqual(batch.artifact_revisions.count(), 1)
+        self.assertContains(self._focused(batch, "pull"), "device schedule could not be read")
+
+    def test_comparison_rejects_new_host_during_local_generation(self):
+        batch, current, params = self._new_comparison()
+        self.client.post("/schedule/publish/", params)
+
+        def changed_device(b):
+            current.host = "different.test"
+            current.save()
+            return self._artifact(b, current, "nmg")
+
+        with (patch("pubtv.operations.automation.generate_nmg_artifact", side_effect=changed_device),
+              patch("pubtv.operations.publication_review.pull_current_controller_schedule") as pull):
+            job = process_due_job_state(batch.jobs.get())
+        self.assertEqual(job.status, "failed")
+        pull.assert_not_called()
+
+    def test_comparison_rejects_new_host_at_point_of_connection(self):
+        from pubtv.operations.publication_review import pull_current_controller_schedule
+
+        batch, current, params = self._new_comparison()
+        self.client.post("/schedule/publish/", params)
+
+        def changed_device(b, **kwargs):
+            current.host = "different.test"
+            current.save()
+            return pull_current_controller_schedule(b, **kwargs)
+
+        with (patch("pubtv.operations.automation.generate_nmg_artifact",
+                    side_effect=lambda b: self._artifact(b, current, "nmg")),
+              patch("pubtv.operations.publication_review.pull_current_controller_schedule", side_effect=changed_device),
+              patch("pubtv.operations.publication_delivery._ftp") as connect):
+            job = process_due_job_state(batch.jobs.get())
+        self.assertEqual(job.status, "failed")
+        self.assertIn("device settings changed", job.error)
+        connect.assert_not_called()
 
     def _snapshot(self, batch, current, *, bytes_=b"device schedule"):
         path = self.root / "captured.bin"

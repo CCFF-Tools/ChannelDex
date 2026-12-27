@@ -90,9 +90,12 @@ def _publication_binding(batch):
     return value
 
 
-def capture_controller_snapshot(batch, *, adapter=None, trigger="manual", actor="owner", bind=True):
+def capture_controller_snapshot(batch, *, adapter=None, trigger="manual", actor="owner", bind=True,
+                                expected_settings_hash=None):
     """Download only the qualified schedule path and persist an immutable snapshot."""
     current = batch.target.ultranexus_settings.filter(is_current=True).first()
+    if expected_settings_hash is not None and canonical_hash(settings_record_snapshot(current)) != expected_settings_hash:
+        raise ValueError("The reviewed device settings changed before comparison.")
     if batch.status == "cancelled":
         raise ValueError("Cancelled publications cannot capture a new review")
     # A live pull is the source of truth. Legacy static base hashes are
@@ -154,11 +157,13 @@ def capture_controller_snapshot(batch, *, adapter=None, trigger="manual", actor=
         return snapshot
 
 
-def pull_current_controller_schedule(batch, *, adapter=None, actor="owner", automatic=False):
+def pull_current_controller_schedule(batch, *, adapter=None, actor="owner", automatic=False,
+                                     expected_settings_hash=None):
     """Manual Pull and automatic preparation entry point; always creates a
     new immutable, batch-bound snapshot, including identical bytes."""
     return capture_controller_snapshot(batch, adapter=adapter,
-        trigger="automatic" if automatic else "manual", actor=actor, bind=True)
+        trigger="automatic" if automatic else "manual", actor=actor, bind=True,
+        expected_settings_hash=expected_settings_hash)
 
 
 def publication_review(batch, snapshot=None):

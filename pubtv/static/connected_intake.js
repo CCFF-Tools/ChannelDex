@@ -62,6 +62,10 @@
       else if (result.paths && result.paths.length) {
         area.value = mergePaths(area.value, result.paths).join('\n');
         status.textContent = result.paths.length + ' file' + (result.paths.length === 1 ? '' : 's') + ' selected.';
+        if (form.hasAttribute('data-inspect-on-pick')) {
+          status.textContent = 'Checking selected files…';
+          form.requestSubmit();
+        }
       } else status.textContent = result.error || 'No files selected.';
     } catch (error) {
       status.textContent = error.message || 'The local file chooser is unavailable; paste absolute paths below.';
@@ -81,16 +85,14 @@
     });
   }
 
-  rows.forEach(function (row, index) {
+  rows.forEach(function (row) {
     var kind = row.querySelector('[data-kind-select]');
     var episodeFields = row.querySelector('[data-episode-fields]');
     var reusableFields = row.querySelector('[data-reusable-fields]');
     var newFields = row.querySelector('[data-new-episode]');
     var show = row.querySelector('[data-show-select]');
     var episode = row.querySelector('[data-episode-select]');
-    var plan = row.querySelector('[data-plan-toggle]');
     var premiere = row.querySelector('[data-premiere-select]');
-    var premiereLabel = row.querySelector('[data-premiere-choice]');
     var help = row.querySelector('[data-premiere-help]');
     var addSlot = row.querySelector('[data-add-slot]');
     var encoding = row.querySelector('[data-encoding]');
@@ -110,26 +112,21 @@
         Array.from(episode.options).forEach(function (option) {
           option.hidden = Boolean(option.dataset.show) && option.dataset.show !== show.value;
         });
-        if (episode.selectedOptions[0] && episode.selectedOptions[0].hidden) episode.value = '';
+        if (episode.selectedOptions[0] && episode.selectedOptions[0].hidden) episode.value = 'new';
         newFields.hidden = episode.value !== 'new';
         newFields.querySelectorAll('input').forEach(function (input) {
           input.disabled = reusable || newFields.hidden;
         });
       }
-      if (plan) {
-        plan.disabled = reusable;
-        var enabled = !reusable && plan.checked;
-        premiereLabel.hidden = !enabled;
-        premiere.required = enabled;
-        premiere.disabled = !enabled;
+      if (premiere) {
         var candidates = choices[show.value] || [];
         var available = selectablePremiereDates(choices, show.value);
-        help.hidden = !enabled;
+        premiere.disabled = reusable || !available.length;
         help.textContent = !show.value ? 'Choose a show to see its premiere dates.'
-          : !candidates.length ? 'Set up a premiere time or uncheck scheduling to save this file now.'
+          : !candidates.length ? 'No premiere dates configured. Save this file now or set up a premiere time.'
           : !available.length ? 'All listed dates are taken. Save without scheduling and choose a later date in the Library.'
-          : 'Times are Eastern. Dates already assigned are unavailable.';
-        addSlot.hidden = !enabled || !show.value || candidates.length > 0;
+          : 'Choosing a date also fills the show’s repeat slots until the next premiere. Times are Eastern.';
+        addSlot.hidden = !show.value || candidates.length > 0;
         if (!addSlot.hidden) addSlot.search = '?show=' + encodeURIComponent(show.value);
       }
       if (encoding) {
@@ -141,7 +138,7 @@
       if (previousShow) saved[previousShow] = premiere.value;
       var candidates = choices[show.value] || [];
       premiere.textContent = '';
-      premiere.add(new Option(candidates.length ? 'Choose an available premiere' : 'No premiere dates configured', ''));
+      premiere.add(new Option('Schedule later', ''));
       candidates.forEach(function (candidate) {
         var option = new Option(candidate.label + ' · ' + candidate.reason +
           (candidate.recommended ? ' (recommended)' : ''), candidate.date);
@@ -149,12 +146,9 @@
         premiere.add(option);
       });
       var available = selectablePremiereDates(choices, show.value);
-      var used = rows.slice(0, index).filter(function (other) {
-        var otherShow = other.querySelector('[data-show-select]');
-        return otherShow && otherShow.value === show.value && other.querySelector('[data-plan-toggle]:checked');
-      }).map(function (other) { return other.querySelector('[data-premiere-select]').value; });
-      premiere.value = available.includes(saved[show.value]) ? saved[show.value]
-        : available.find(function (value) { return !used.includes(value); }) || '';
+      premiere.value = available.includes(saved[show.value]) ? saved[show.value] : '';
+      var hint = row.querySelector('[data-show-hint]');
+      if (hint) hint.hidden = true;
       previousShow = show.value;
     }
     if (show && premiere) show.addEventListener('change', changeShow);

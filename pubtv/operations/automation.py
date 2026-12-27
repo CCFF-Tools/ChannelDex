@@ -156,11 +156,80 @@ def preview_schedule(occurrences, *, target=None, research_passed=False, workflo
     return {"rows": rows, "blockers": blockers, "research_gates": gates, "ready": not blockers}
 
 
+def comparison_key(batch, *, generated=None):
+    """Bind a first comparison to the displayed additions, media and device."""
+    if (batch.status != "previewed" or batch.approval_2_status != "pending"
+            or batch.workflow_mode != "selected_changes" or batch.reconciliation_mode != "preserve"
+            or batch.controller_snapshot_id or batch.requested_activation_at or batch.activated_at
+            or batch.delivery_operations.exists() or batch.artifact_revisions.exclude(pk=generated.pk if generated else None).exists()
+            or getattr(batch, "guided_delivery", None)):
+        return None
+    selections = list(batch.occurrence_selections.select_related("occurrence__asset"))
+    if not selections or any(
+        s.operation != "add" or s.occurrence.status != "planned" or s.occurrence.starts_at <= timezone.now()
+        or s.occurrence.station_id != batch.target.station_id or s.occurrence_revision != s.occurrence.revision
+        for s in selections
+    ):
+        return None
+    settings = batch.target.ultranexus_settings.filter(is_current=True).first()
+    if (not settings or restricted_target_blockers(settings)
+            or not (settings.host and settings.port and settings.secret_reference)
+            or settings.settings.get("bin_resource_template_reference") is None
+            or settings.settings.get("bin_schedule_template_slot") is None
+            or publication_cycle_provenance_blockers(batch)
+            or preview_schedule([s.occurrence for s in selections], target=batch.target, research_passed=True)["blockers"]):
+        return None
+    snapshot = publication_snapshot(batch)
+    if generated:
+        if generated.manifest.get("target_settings") != snapshot["target_settings"]:
+            return None
+        snapshot["artifacts"] = []
+    # A first comparison always reads a new copy. Another review's snapshot is irrelevant.
+    snapshot.pop("controller_snapshot_hash", None)
+    return canonical_hash([batch.pk, batch.target.station_id, snapshot])
+
+
+def _prepare_comparison(job, batch):
+    """One explicitly requested device read and two local checks. No delivery."""
+    from .publication_review import pull_current_controller_schedule
+
+    step = "selection"
+    try:
+        key = job.result["comparison_key"]
+        if not key or comparison_key(batch) != key:
+            raise ValueError("The selected changes are out of date.")
+        step = "schedule"
+        nmg = generate_nmg_artifact(batch)
+        batch.refresh_from_db()
+        if comparison_key(batch, generated=nmg) != key:
+            raise ValueError("The review changed during preparation.")
+        step = "comparison"
+        snapshot = pull_current_controller_schedule(batch, automatic=False,
+            expected_settings_hash=canonical_hash(nmg.manifest["target_settings"]))
+        batch.refresh_from_db()
+        if (batch.controller_snapshot_id != snapshot.pk or batch.status != "previewed"
+                or batch.delivery_operations.exists()):
+            raise ValueError("The comparison changed during preparation.")
+        step = "delivery_file"
+        binary = generate_bin_artifact(batch)
+        job.result = {**job.result, "nmg_artifact_id": nmg.pk, "bin_artifact_id": binary.pk,
+                      "controller_snapshot_hash": snapshot.snapshot_hash}
+        job.status = "succeeded"
+        job.error = ""
+    except Exception as exc:  # noqa: BLE001 - isolate adapter failures from the long-running worker
+        job.status = "failed"
+        job.result = {**job.result, "failed_step": step}
+        job.error = str(exc)
+    job.finished_at = timezone.now()
+    job.save(update_fields=["status", "result", "error", "finished_at"])
+    return job
+
+
 def process_due_job_state(job, *, now=None, already_claimed=False):
     """Advance a queued publication job once; repeated calls are harmless.
 
-    This accepts the optional PublicationJob model without coupling the UI to a
-    worker implementation. Jobs remain blocked until both research and Approval 2.
+    Preparation and comparison can run before schedule approval. Delivery
+    still requires the approved, unchanged review and its device checks.
     """
     now = now or timezone.now()
     # Helpers are also called directly by tests and recovery tooling. Claim a
@@ -188,6 +257,9 @@ def process_due_job_state(job, *, now=None, already_claimed=False):
     if requested and requested > now:
         return job
     publication = getattr(job, "publication_batch", None)
+    if (publication and getattr(job, "kind", "") == "prepare_publication"
+            and isinstance(getattr(job, "result", None), dict) and job.result.get("comparison_key")):
+        return _prepare_comparison(job, publication)
     if publication and getattr(job, "kind", "") in {"prepare_publication", "generate_nmg", "generate_bin"}:
         # The local worker owns execution; this helper is intentionally
         # conservative and never falls back to configured static BIN bytes.

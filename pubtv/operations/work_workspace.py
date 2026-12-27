@@ -7,12 +7,13 @@ remain the source of truth.
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from django.utils import timezone
 
 from .action_items import build_daily_work
-from .models import Episode, Occurrence
+from .models import Episode, MediaIntakeDraft, Occurrence
 
 
 def _local_date(value, station):
@@ -52,9 +53,10 @@ def _episode_items(station, selected_date):
             "suggested_airtime": due.isoformat() if due else None,
             "sort_date": due.date().isoformat() if due else "9999-12-31",
             "sort_at": due,
-            "blocker": "Choose a premiere cycle" if due is None else "Suggested premiere – confirm its dates to add it to the schedule",
-            "action_label": "Review episode dates",
-            "url": f"/episodes/{episode.pk}/?return=/work/",
+            "blocker": "Choose a first showing." if due is None else "Check the suggested date and repeats before scheduling.",
+            "action_label": "Schedule episode",
+            "url": f"/shows/{episode.show_id}/premieres/?episode_ids={episode.pk}"
+                   + (f"&first_premiere_date={due.date()}" if due else ""),
             "url_name": "episode-detail", "url_args": (episode.pk,),
             "derived": True,
         })
@@ -62,23 +64,25 @@ def _episode_items(station, selected_date):
 
 
 def _draft_items(station):
-    """Read optional MediaIntakeDraft records without coupling to migrations."""
-    try:
-        from .models import MediaIntakeDraft
-    except ImportError:
-        return []
-    fields = {f.name for f in MediaIntakeDraft._meta.get_fields()}
-    query = MediaIntakeDraft.objects.all()
-    if "station" in fields:
-        query = query.filter(station=station)
-    if "state" in fields:
-        query = query.exclude(state__in=["submitted", "complete", "completed", "cancelled"])
-    return [{
-        "key": f"intake:{draft.pk}", "kind": "intake", "title": "Finish media intake draft",
-        "label": (draft.payload or {}).get("title", "Untitled intake draft") if "payload" in fields else "Untitled intake draft",
-        "next_airtime": None, "blocker": "Complete intake details before media can be prepared",
-        "url": f"/intake/{draft.token}/", "action_label": "Resume intake", "derived": True,
-    } for draft in query.order_by("updated_at", "pk")]
+    drafts = MediaIntakeDraft.objects.filter(station=station, state__in=["draft", "failed"])
+    items = []
+    for draft in drafts.order_by("-updated_at"):
+        rows = draft.payload.get("rows", [])
+        pending = draft.payload.get("pending_paths", [])
+        if not rows and not pending:
+            continue
+        names = [(row.get("file") or {}).get("name") or (row.get("metadata") or {}).get("asset_name") or "Reusable media"
+                 for row in rows] + [Path(path).name for path in pending]
+        ready = draft.state == "draft" and draft.payload.get("step") == "device_review"
+        reason = ("Confirm the details to save this media." if ready else "Finish identifying this media.")
+        items.append({
+            "key": f"intake:{draft.pk}", "kind": "intake",
+            "title": names[0] + (f" and {len(names) - 1} more" if len(names) > 1 else ""),
+            "blocker": "Check the file or correct its details." if draft.state == "failed" else reason,
+            "url": f"/intake/{draft.token}/", "action_label": "Review and save" if ready else "Resume adding media",
+            "derived": True,
+        })
+    return items
 
 
 def build_work_workspace(station, selected_date=None):
@@ -116,15 +120,14 @@ def build_work_workspace(station, selected_date=None):
     for queued_item in list(queued):
         if queued_item.get("kind") != "episode":
             continue
-        label = queued_item.get("label", "")
         matching = next((item for item in actions
-                         if item.get("title") == f"Add media for {label}"), None)
+                         if item["key"] in {f"catalog:{queued_item['url_args'][0]}", f"asset:{queued_item['key']}"}), None)
         if matching:
-            matching["next_airtime"] = queued_item.get("next_airtime")
-            matching["suggested_airtime"] = queued_item.get("suggested_airtime")
-            matching["sort_at"] = queued_item.get("sort_at")
-            matching["blocker"] = queued_item.get("blocker")
-            matching["action_label"] = "Add media"
+            if matching["key"].startswith("catalog:"):
+                matching["next_airtime"] = queued_item.get("next_airtime")
+                matching["suggested_airtime"] = queued_item.get("suggested_airtime")
+                matching["sort_at"] = queued_item.get("sort_at")
+                matching["reason"] = "Add a video to this episode. You can schedule its premiere at the same time."
             queued.remove(queued_item)
 
     def chronological(item):
@@ -148,8 +151,8 @@ def build_work_workspace(station, selected_date=None):
         "action_items": actions,
         "waiting_items": waiting,
         "queue_items": queued,
-        "groups": [{"title": "Incoming and unfinished – earliest airtime first", "items": attention},
-                   {"title": "Running or waiting", "items": waiting}],
+        "groups": [{"title": "Needs your attention", "items": attention},
+                   {"title": "In progress", "items": waiting, "waiting": True}],
         "action_count": len(actions) + len(queued),
     }
 

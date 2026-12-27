@@ -6,7 +6,7 @@
     <p class="eyebrow">Schedule</p>
     <h1>{% if focused_batch %}Review selected schedule changes{% else %}Review pending schedule changes{% endif %}</h1>
     {% if focused_batch %}
-      <a href="{% url 'schedule-publish' %}">All schedule reviews</a>
+      <a href="{% url 'work' %}">Back to Work</a> · {% if publication_cards.0.first_date %}<a href="{% url 'schedule' %}?date={{ publication_cards.0.first_date|date:'Y-m-d' }}&amp;view=schedule">View scheduled showings</a> · {% endif %}<a href="{% url 'schedule-publish' %}">All schedule reviews</a>
     {% else %}
       <p class="lede">Choose the plays to compare with a playback device. You’ll approve the changes separately before delivery.</p>
     {% endif %}
@@ -65,8 +65,9 @@
       <h3>Device qualification</h3>{% for gate in research_gates %}<p>{{ gate.key }} · {{ gate.status }} {{ gate.evidence }}</p>{% empty %}<p>No qualification evidence recorded. Device delivery remains blocked.</p>{% endfor %}
     </details>
   {% else %}
+    <div role="status" class="visually-hidden" data-review-update></div>
     {% for card in publication_cards %}{% with batch=card.batch step=card.next_action_code %}
-      <article id="publication-{{ batch.pk }}" class="list-card">
+      <article id="publication-{{ batch.pk }}" class="list-card"{% if step == 'refresh' %} data-waiting-for="comparison" data-review="{{ batch.pk }}"{% elif step == 'blocked' and card.readiness.waiting %} data-waiting-for="video" data-waiting-key="{{ card.readiness.waiting_key }}" data-review="{{ batch.pk }}"{% endif %}>
         <h2>{{ batch.target }}</h2>
         <h3>Selected plays</h3>
         <ul>{% for selection in card.selected_plays %}
@@ -74,10 +75,10 @@
         {% empty %}<li>No plays selected.</li>{% endfor %}</ul>
         {% if card.publication_review.diff %}{% include "ultranexus_publication_review.html" with review=card.publication_review %}{% endif %}
         <div class="review-step">
-          <p><strong>{% if step == 'done' or step == 'cancelled' %}Status{% else %}Next action:{% endif %}</strong> {{ card.next_action }}</p>
+          <p><strong>{% if step == 'done' or step == 'cancelled' or step == 'refresh' or step == 'blocked' and card.readiness.running %}Status{% else %}Next action:{% endif %}</strong> {{ card.next_action }}</p>
           {% for choice in card.readiness.waiting %}
             <p>{{ choice.assignment.episode.title }} · {{ choice.asset.file_name }}
-              {% if choice.current_job %} · {{ choice.current_job.get_execution_status_display }} · <a href="{% url 'media-queue' %}#item-{{ choice.current_job.pk }}">View media job</a>
+              {% if choice.current_job %} · <span data-preparation="{{ choice.current_job.pk }}">{% if choice.running %}{{ choice.current_job.get_execution_status_display }}{% else %}Needs attention{% endif %}</span> · <a href="{% url 'media-queue' %}?batch={{ choice.current_job.batch_id }}#item-{{ choice.current_job.pk }}">{% if choice.running %}View media job{% else %}Check preparation{% endif %}</a>
               {% elif not card.device_configured %}<a href="{% url 'device-settings' batch.target_id %}">Set up the playback device</a>
               {% else %}<a href="{% url 'connected-intake' %}?asset={{ choice.asset_id }}&amp;target={{ batch.target_id }}">Prepare video</a>{% endif %}
             </p>
@@ -102,7 +103,11 @@
                 <input type="hidden" name="operation_id" value="{{ card.operation.pk }}">
                 <input type="hidden" name="operation_state" value="{{ card.operation.state }}">
               {% endif %}
-              {% if step == 'nmg' %}
+              {% if step == 'compare' %}
+                <input type="hidden" name="comparison_token" value="{{ card.comparison_token }}">
+                <p>ChannelDex will read the schedule from {{ batch.target }} and prepare a comparison. Nothing will be sent or activated.</p>
+                <button class="primary" name="action" value="compare_schedule">Compare with device schedule</button>
+              {% elif step == 'nmg' %}
                 <button class="primary" name="action" value="generate_nmg">Generate reviewed schedule file</button>
               {% elif step == 'pull' %}
                 <button class="primary" name="action" value="review_publication">Compare with current device schedule</button>
@@ -148,7 +153,7 @@
             {% endif %}
           </details>
         {% endif %}
-        {% if not card.operation and batch.status != 'cancelled' %}
+        {% if not card.operation and batch.status != 'cancelled' and step != 'refresh' %}
           <details><summary>Edit change types and device mappings</summary>
             {% for selection in card.selected_plays %}
     <form method="post" class="inline-details">{% csrf_token %}{% include "originating_station_field.html" %}<input type="hidden" name="action" value="set_publication_change"><input type="hidden" name="selection" value="{{ selection.pk }}"><span>{{ selection.occurrence }}</span><label>Change <select name="operation"><option value="add"{% if selection.operation == 'add' %} selected{% endif %}>Add</option><option value="move"{% if selection.operation == 'move' %} selected{% endif %}>Move</option><option value="replace"{% if selection.operation == 'replace' %} selected{% endif %}>Replace</option><option value="delete"{% if selection.operation == 'delete' %} selected{% endif %}>Delete</option></select></label><label>Source BIN slot <input name="source_bin_slot" type="number" min="0" max="2999" value="{{ selection.source_bin_slot|default_if_none:'' }}"></label><label>Source record SHA-256 <input name="source_bin_record_hash" size="68" maxlength="64" value="{{ selection.source_bin_record_hash }}"></label><button type="submit">Save change</button></form>
@@ -166,6 +171,6 @@
       </article>
     {% endwith %}{% endfor %}
   {% endif %}
-  <a href="{% url 'schedule' %}{% if selected_week %}?date={{ selected_week|date:'Y-m-d' }}{% endif %}">Back to schedule</a>
+  {% if not focused_batch %}<a href="{% url 'schedule' %}{% if selected_week %}?date={{ selected_week|date:'Y-m-d' }}{% endif %}">Back to schedule</a>{% endif %}
 </div>
 {% endblock %}

@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from uuid import UUID, uuid4, uuid5
 from zoneinfo import ZoneInfo
 
+from django.contrib import messages
 from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.http import HttpResponseBadRequest
@@ -69,9 +70,24 @@ def suggest_metadata(filename: str, *, show: Show | None = None, context: str = 
     number = int(match.group(1)) if match else None
     title_stem = stem if not match else stem[:match.start()] + stem[match.end():]
     cleaned = re.sub(r"[._-]+", " ", title_stem).strip()
+    if number and (not cleaned or (show and cleaned.casefold() in {show.title.casefold(), show.code.casefold()})):
+        cleaned = f"Episode {number}"
     return {"show_id": show.pk if show else None, "show_title": show.title if show else "",
             "episode_title": cleaned[:160], "episode_number": number or "",
             "context": context[:500], "confidence": "medium" if number else "low"}
+
+
+def _suggest_show(filename, shows):
+    """Suggest only a unique complete show name or code at a word boundary."""
+    def words(value):
+        return re.findall(r"[^\W_]+", value.casefold())
+
+    stem = words(Path(filename).stem)
+    matches = [show for show in shows if any(
+        prefix and stem[:len(prefix)] == prefix
+        for prefix in (words(show.title), words(show.code or ""))
+    )]
+    return matches[0] if len(matches) == 1 else None
 
 
 def _payload(draft):
@@ -189,17 +205,18 @@ def add_source_paths(draft, paths: Iterable[str], *, expected_revision=None, pro
         rows = list(payload["rows"])
         known = {(row.get("file") or {}).get("key") for row in rows}
         context = intake_context or _draft_context(payload, locked.station)
+        shows = list(Show.objects.filter(station=locked.station, archived_at__isnull=True))
         for facts in inspected:
             if facts["key"] in known:
                 continue
-            suggestion = suggest_metadata(facts["name"])
             episode = context.get("episode")
             asset = context.get("asset")
-            show = context.get("show") or (episode.show if episode else None)
+            show = context.get("show") or (episode.show if episode else _suggest_show(facts["name"], shows))
+            suggestion = suggest_metadata(facts["name"], show=show)
             rows.append({"kind": "reusable" if asset and not asset.episode_id else "episode",
                          "file": facts, "suggestion": suggestion,
                          "metadata": {"show_id": show.pk if show else None,
-                                      "episode_id": episode.pk if episode else ("new" if show else ""),
+                                      "episode_id": episode.pk if episode else "new",
                                       "episode_title": episode.title if episode else suggestion["episode_title"],
                                       "episode_number": episode.episode_number if episode and episode.episode_number else (suggestion["episode_number"] or ""),
                                       "target_id": context.get("target").pk if context.get("target") else None,
@@ -256,6 +273,9 @@ def _posted_rows(request, current_rows):
             duplicate_action=request.POST.get(f"duplicate_action_{index}", ""),
             dates={"premiere_date": request.POST.get(f"premiere_date_{index}", "").strip(),
                    "plan": request.POST.get(f"plan_{index}") == "on"})
+        if f"schedule_{index}" in request.POST:
+            selected = request.POST[f"schedule_{index}"].strip()
+            row["dates"] = {"premiere_date": selected, "plan": bool(selected)}
         rows.append(row)
     return rows
 
@@ -406,12 +426,31 @@ def _validate_rows(rows, station):
     return validated
 
 
+def _destination_hashes(rows, station):
+    """Bind all reviewed destinations, including reusable media, before any job starts."""
+    from .automation import canonical_hash, target_settings_snapshot
+
+    ids = {row["metadata"]["target_id"] for row in rows
+           if row["metadata"].get("target_id") and row.get("file", {}).get("path")}
+    targets = Device.objects.select_for_update().filter(station=station, pk__in=ids).order_by("pk")
+    hashes = {}
+    for target in targets:
+        snapshot = target_settings_snapshot(target)
+        if not snapshot:
+            raise ValueError("The playback destination changed. Check its settings before preparing media.")
+        hashes[str(target.pk)] = canonical_hash(snapshot)
+    if len(hashes) != len(ids):
+        raise ValueError("The playback destination changed. Choose a device in this channel.")
+    return hashes
+
+
 def _groups(rows):
     groups = {}
     for position, row in enumerate(rows):
         metadata = row.get("metadata") or {}
         if row.get("kind") == "episode":
-            groups.setdefault((metadata.get("show_id"), metadata.get("target_id")), []).append((position, row))
+            planned = bool(row.get("dates", {}).get("plan"))
+            groups.setdefault((metadata.get("show_id"), metadata.get("target_id"), planned), []).append((position, row))
     return groups
 
 
@@ -506,7 +545,14 @@ def resolve_rows(draft, rows, *, expected_revision=None):
     )
     binding = _binding(validated)
     review_groups = []
-    for (show_id, target_id), group in _groups(validated).items():
+    destination_hashes = _destination_hashes(validated, locked.station)
+    planned_shows = set()
+    for (show_id, target_id, planned), group in _groups(validated).items():
+        if planned:
+            # Both proposals would otherwise be based on the same unsaved show schedule.
+            if show_id in planned_shows:
+                raise ValueError("Schedule this show's premieres for one destination at a time.")
+            planned_shows.add(show_id)
         first_date = _selected_group_date(group)
         _validate_group_premiere_choices(group, locked.station)
         if target_id is None:
@@ -518,7 +564,7 @@ def resolve_rows(draft, rows, *, expected_revision=None):
             continue
         show = Show.objects.get(pk=show_id, station=locked.station)
         target = Device.objects.get(pk=target_id, station=locked.station)
-        token = uuid5(locked.token, f"review:{locked.revision}:{show_id}:{target_id}")
+        token = uuid5(locked.token, f"review:{locked.revision}:{show_id}:{target_id}:{planned}")
         review = create_intake_review(target=target, show=show,
             action="prepare_and_plan" if first_date else "prepare_only", submission_token=token)
         _stage_review_rows(review, _review_rows(group))
@@ -537,7 +583,8 @@ def resolve_rows(draft, rows, *, expected_revision=None):
                 "recommended": candidate.get("recommended", False), "proposal": candidate.get("proposal")}
                 for candidate in candidates]})
     payload = _payload(locked)
-    payload.update(step="device_review", review_groups=review_groups,
+    payload.update(step="device_review", review_groups=review_groups, link_scheduled_media=True,
+        destination_hashes=destination_hashes,
         review_tokens=[g["review_token"] for g in review_groups if g["review_token"]], metadata_binding=binding)
     return _save_payload(locked, payload, expected_revision=locked.revision)
 
@@ -603,6 +650,26 @@ def _no_target_preview(group, station):
     return _intake_premiere_proposal(review, date.fromisoformat(first))
 
 
+def _save_schedule_reviews(draft, scheduled, actor):
+    """Reuse the guarded cycle review for exactly the new, explicitly planned plays."""
+    from .schedule_preparation import confirm_schedule_preparation, preview_schedule_preparation
+
+    reviews = []
+    for (target, week), choices in scheduled.items():
+        preview = preview_schedule_preparation(target, choices)
+        if preview["excluded"] or any(
+            play.is_exception or play.asset_id != row.asset.pk or play.station_id != draft.station_id
+            for row in preview["rows"] for play in row.occurrences
+        ):
+            raise ValueError("A showing changed or its start time passed. Review the dates again.")
+        batch = confirm_schedule_preparation(
+            target, choices, preview["snapshot"], actor=actor,
+            review_token=uuid5(draft.token, f"publication:{target.pk}:{week}"),
+        )
+        reviews.append({"id": batch.pk, "week": week.isoformat(), "plays": len(preview["included"])})
+    return reviews
+
+
 @transaction.atomic
 def confirm_draft(draft, *, expected_revision, actor="owner"):
     Model = _draft_model()
@@ -620,6 +687,12 @@ def confirm_draft(draft, *, expected_revision, actor="owner"):
         raise ValueError("Metadata or dates changed after review; review the intake again.")
     _assert_active_bindings(rows, locked.station)
     from .media_queue import MediaIntakeReview, confirm_intake_review
+    from .models import WeeklyEpisodeAssignment
+    # Already reviewed drafts from older versions retain their original contract.
+    link_media = bool(payload.get("link_scheduled_media"))
+    if link_media and _destination_hashes(rows, locked.station) != payload.get("destination_hashes"):
+        raise ValueError("The playback destination changed. Review the media again before saving.")
+    scheduled = {}
     results, completed_positions = [], set()
     for group_info in payload.get("review_groups", []):
         positions = group_info["positions"]
@@ -631,11 +704,24 @@ def confirm_draft(draft, *, expected_revision, actor="owner"):
                     or review.payload.get("draft_revision") != locked.revision
                     or review.payload.get("metadata_binding") != payload.get("metadata_binding")):
                 raise ValueError("The preparation review no longer matches this draft.")
-            batch, created = confirm_intake_review(review,
+            if link_media and (review.target_id != group_info["target_id"] or review.show_id != group_info["show_id"]):
+                raise ValueError("The playback destination changed. Review the media again before saving.")
+            batch, created = confirm_intake_review(review, link_scheduled_media=link_media,
                 first_premiere_date=group_info.get("first_premiere_date"), actor=actor)
             review.refresh_from_db()
-            episode_ids = list(batch.items.exclude(asset__episode=None).order_by("position", "pk")
-                               .values_list("asset__episode_id", flat=True))
+            items = list(batch.items.select_related("asset").order_by("position", "pk"))
+            episode_ids = [item.asset.episode_id for item in items]
+            if link_media and group_info.get("first_premiere_date"):
+                if not created:
+                    raise ValueError("This media was prepared separately. Review the current schedule again.")
+                assignments = WeeklyEpisodeAssignment.objects.filter(show=review.show).in_bulk(
+                    review.payload["assignment_ids"])
+                for pk, item in zip(review.payload["assignment_ids"], items, strict=True):
+                    assignment = assignments[pk]
+                    # The controller uses weekly clock positions. Successive premieres
+                    # need separate reviews even when all files arrive together.
+                    scheduled.setdefault((review.target, assignment.week_start), []).append(
+                        {"assignment": assignment, "asset": item.asset})
             republication_ids = sorted({
                 int(play["id"])
                 for position in positions
@@ -655,24 +741,26 @@ def confirm_draft(draft, *, expected_revision, actor="owner"):
         saved = [_save_catalog_row(locked.station, row, actor=actor) for _position, row in group]
         assignment_ids = []
         if planned_cycles:
-            from .models import WeeklyEpisodeAssignment
             from .services import audit, materialize_assignment
-            for (episode, _asset, _created), cycle in zip(saved, planned_cycles):
+            for (episode, asset, _created), cycle in zip(saved, planned_cycles, strict=True):
                 assignment = WeeklyEpisodeAssignment(show=episode.show, week_start=date.fromisoformat(cycle["week_start"]),
                     premiere_date=date.fromisoformat(cycle["premiere_date"]), episode=episode, selection_type="premiere")
-                assignment.full_clean(); assignment.save(); materialize_assignment(assignment)
+                assignment.full_clean()
+                assignment.save()
+                materialize_assignment(assignment, initial_asset=asset if link_media else None)
                 audit("create", "WeeklyEpisodeAssignment", assignment,
                       f"Reviewed connected intake premiere planned: {episode.title}", actor)
                 assignment_ids.append(assignment.pk)
-        for (_position, row), (episode, asset, created) in zip(group, saved):
+        for index, ((_position, row), (episode, asset, created)) in enumerate(zip(group, saved)):
             corrected = bool(row.get("future_plays"))
             future = list(Occurrence.objects.filter(station=locked.station, episode=episode,
+                pk__in=[play["id"] for play in row.get("future_plays", [])],
                 starts_at__gte=timezone.now(), status="planned", is_exception=False)
                 .values_list("pk", flat=True)) if episode and corrected else []
             results.append({"kind": "catalogued", "episode_id": episode.pk if episode else None,
                 "episode_ids": [episode.pk] if episode else [],
                 "asset_id": asset.pk, "created": created, "preparation_blocked": True,
-                "assignment_ids": assignment_ids, "republication_occurrence_ids": future})
+                "assignment_ids": assignment_ids[index:index + 1], "republication_occurrence_ids": future})
         completed_positions.update(positions)
     for position, row in enumerate(rows):
         if position in completed_positions:
@@ -692,7 +780,10 @@ def confirm_draft(draft, *, expected_revision, actor="owner"):
             "asset_id": asset.pk, "episode_ids": [], "batch_id": batch_id,
             "created": created, "preparation_blocked": preparation_blocked,
             "assignment_ids": [], "republication_occurrence_ids": []})
-    payload.update(step="complete", results=results, completed_at=timezone.now().isoformat(),
+    if link_media and _destination_hashes(rows, locked.station) != payload.get("destination_hashes"):
+        raise ValueError("The playback destination changed. Review the media again before saving.")
+    payload.update(step="complete", results=results, schedule_reviews=_save_schedule_reviews(locked, scheduled, actor),
+                   completed_at=timezone.now().isoformat(),
                    status={"state": "complete", "message": ""})
     locked.payload = payload; locked.state = "complete"; locked.revision += 1
     locked.save(update_fields=["payload", "state", "revision", "updated_at"])
@@ -833,7 +924,14 @@ def connected_intake_view(request, token=None):
                 posted = _posted_rows(request, payload.get("rows", [])); payload["rows"] = posted
                 draft = resolve_rows(draft, posted, expected_revision=request.POST.get("revision") or None)
             elif action == "confirm":
-                confirm_draft(draft, expected_revision=request.POST.get("revision"))
+                results, created = confirm_draft(draft, expected_revision=request.POST.get("revision"))
+                draft.refresh_from_db()
+                reviews = draft.payload.get("schedule_reviews", [])
+                if len(reviews) == 1 and all(result.get("assignment_ids") and result.get("batch_id")
+                                              and not result.get("republication_occurrence_ids") for result in results):
+                    if created:
+                        messages.success(request, "Media saved and scheduled. Preparation queued. The schedule still needs approval.")
+                    return redirect(f"{reverse('schedule-publish')}?batch={reviews[0]['id']}")
                 return redirect(_draft_url(draft))
             else:
                 raise ValueError("Unknown intake action.")
@@ -868,7 +966,10 @@ def connected_intake_view(request, token=None):
     premiere_choices = _premiere_choice_context(shows)
     show_names = {str(show.pk): show.title for show in shows}
     target_names = {str(target.pk): target.name for target in targets}
-    offsets = {}
+    for group_info in review_groups:
+        proposal = group_info.get("selected_proposal") or {}
+        for position, cycle in zip(group_info["positions"], proposal.get("cycles", [])):
+            rows[position]["cycle"] = cycle
     for row in rows:
         metadata = row["metadata"]
         match = row.get("matched_media")
@@ -879,15 +980,17 @@ def connected_intake_view(request, token=None):
         row["show_name"] = show_names.get(show_id, "")
         row["destination"] = target_names.get(str(metadata.get("target_id")), "")
         row["premiere_candidates"] = premiere_choices.get(show_id, [])
-        available = [c for c in row["premiere_candidates"] if not c["occupied"]]
-        offset = offsets.get(show_id, 0)
-        if offset < len(available):
-            row["suggested_premiere_date"] = available[offset]["date"]
-        if row.get("kind") == "episode":
-            offsets[show_id] = offset + 1
+        row["show_suggested"] = bool(not match and not draft_context.get("show") and show_id
+                                     and str(row.get("suggestion", {}).get("show_id")) == show_id)
     first_date = min((g["first_premiere_date"] for g in review_groups if g.get("first_premiere_date")), default="")
     results = payload.get("results", [])
+    schedule_reviews = payload.get("schedule_reviews", [])
     if results:
+        from .models import SchedulePublicationBatch
+        batches = SchedulePublicationBatch.objects.filter(target__station=station).select_related("target").in_bulk(
+            [review["id"] for review in schedule_reviews])
+        for review in schedule_reviews:
+            review["batch"] = batches.get(review["id"])
         episodes = Episode.objects.filter(show__station=station).in_bulk(
             [pk for result in results for pk in result.get("episode_ids", [])])
         for result in results:
@@ -898,7 +1001,8 @@ def connected_intake_view(request, token=None):
         "episodes": Episode.objects.filter(show__station=station, show__archived_at__isnull=True,
             archived_at__isnull=True).select_related("show").order_by("show__title", "title"),
         "error": error or payload.get("status", {}).get("message", ""),
-        "review_groups": review_groups, "results": results,
+        "review_groups": review_groups, "results": results, "schedule_reviews": schedule_reviews,
+        "link_media": payload.get("link_scheduled_media"),
         "premiere_choices": premiere_choices,
         "draft_context": draft_context,
         "pending_paths_text": "\n".join(payload.get("pending_paths") or []),
