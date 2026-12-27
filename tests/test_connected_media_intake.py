@@ -183,7 +183,7 @@ class ConnectedMediaIntakeTests(TestCase):
         response = self.client.get(f"/intake/?episode={self.episode.pk}")
         self.assertEqual(response.status_code, 200)
         content = response.content.decode()
-        self.assertIn("Connected intake", content)
+        self.assertIn("Add media", content)
         self.assertIn(self.episode.show.title, content)
 
     def test_existing_episode_asset_post_review_and_confirm_reuses_asset(self):

@@ -1,20 +1,77 @@
 {% extends "base.html" %}
-{% block page_title %}Review cycle delivery{% endblock %}
+{% block page_title %}{% if review %}Review video choices{% else %}Choose episode videos{% endif %} · ChannelDex{% endblock %}
 {% block content %}
-<div class="page-heading"><h1>Review cycle delivery</h1><p class="lede">Select confirmed cycles and exact episode videos. Review premieres and linked replays together, even while media is being prepared. <a href="{% url 'help' %}">Read the workflow guide</a>.</p></div>
-{% if error %}<p role="alert">{{ error }}</p>{% endif %}
+<div class="media-editor">
+<div class="page-heading">
+  <p class="eyebrow">Schedule</p>
+  <h1>{% if review %}Review video choices{% else %}Choose episode videos{% endif %}</h1>
+  <p class="lede">Choose one video for each episode and its linked repeats. You can save the schedule while preparation is still in progress.</p>
+</div>
+{% if error %}<p class="errorlist" role="alert">{{ error }}</p>{% endif %}
 {% if review %}
-<h2>Review · {{ target }}</h2><p>{% if review.ready %}Selected media is ready for this device.{% else %}Waiting for media or review corrections. Saving a plan never starts schedule delivery.{% endif %}</p>
-{% for row in rows %}<article class="list-card"><h3>{{ row.assignment.show }} · {{ row.assignment.episode }} · {{ row.assignment.premiere_date }}</h3><p>Selected video: {{ row.asset.file_name }} · {{ row.asset.version }} · {{ row.readiness|title }}{% if row.job %} · <a href="{% url 'media-queue' %}#item-{{ row.job.pk }}">Media preparation job</a>{% endif %}</p>
-{% for blocker in row.blockers %}<p role="alert">{{ blocker }}</p>{% endfor %}
-<table><thead><tr><th>Playback</th><th>Review</th><th>Existing media</th><th>Controller mappings</th></tr></thead><tbody>
-{% for entry in row.entries %}<tr><td>{{ entry.occurrence.starts_at }} · {{ entry.occurrence.get_schedule_role_display }} · revision {{ entry.occurrence.revision }}</td><td>{{ entry.reason }}{% if entry.replacement %} · Replaces media{% endif %}</td><td>{{ entry.occurrence.asset|default:"No media chosen" }}</td><td>{% for mapping in entry.mappings %}Publication {{ mapping.publication_batch_id }}: {{ mapping.operation }}{% if mapping.source_bin_slot != None %} · BIN slot {{ mapping.source_bin_slot }} · {{ mapping.source_bin_record_hash }}{% endif %}<br>{% empty %}No recorded mapping. Review Add or explicit mapping in Schedule delivery.{% endfor %}</td></tr>{% endfor %}
-</tbody></table></article>{% endfor %}
-{% if not review.blockers %}<form method="post">{% csrf_token %}{% include "originating_station_field.html" %}<input type="hidden" name="action" value="confirm"><input type="hidden" name="date" value="{{ selected_date|date:'Y-m-d' }}"><input type="hidden" name="review_token" value="{{ review_token }}"><label><input type="checkbox" name="confirm_replacements"> I reviewed and authorize the listed replacements of existing media choices</label><button type="submit" class="primary">Confirm reviewed cycle delivery</button></form>{% endif %}
-<p><a href="{% url 'schedule-prepare' %}?date={{ selected_date|date:'Y-m-d' }}{% if target %}&amp;target={{ target.pk }}{% endif %}">Change selections</a></p>
+  <h2>{{ target }}</h2>
+  <p>{% if review.ready %}Selected media is ready for this device.{% else %}Check the items below. Delivery waits for verified media.{% endif %}</p>
+  {% for row in rows %}
+    <article class="list-card">
+      <h3>{{ row.assignment.show }} · {{ row.assignment.episode.title }} · {{ row.assignment.premiere_date }}</h3>
+      <p>{{ row.asset.file_name }} · {{ row.asset.version }} · {{ row.readiness|title }}
+        {% if row.job %} · <a href="{% url 'media-queue' %}#item-{{ row.job.pk }}">Media preparation job</a>{% endif %}
+      </p>
+      {% for blocker in row.blockers %}<p role="alert">{{ blocker }}</p>{% endfor %}
+      <table>
+        <thead><tr><th>Play</th><th>Review</th><th>Current video</th></tr></thead>
+        <tbody>{% for entry in row.entries %}
+          <tr><td>{{ entry.occurrence.starts_at }} · {{ entry.occurrence.get_schedule_role_display }}</td>
+            <td>{{ entry.reason }}{% if entry.replacement and entry.reason == 'Included' %} · Replaces video{% endif %}</td>
+            <td>{{ entry.occurrence.asset|default:"No video chosen" }}</td>
+          </tr>
+        {% endfor %}</tbody>
+      </table>
+      <details class="advanced"><summary>Revisions and device mappings</summary>
+        {% for entry in row.entries %}<p>{{ entry.occurrence.starts_at }} · revision {{ entry.occurrence.revision }}
+          {% for mapping in entry.mappings %}<br>Review {{ mapping.publication_batch_id }} · {{ mapping.operation }}{% if mapping.source_bin_slot != None %} · BIN slot {{ mapping.source_bin_slot }} · <code>{{ mapping.source_bin_record_hash }}</code>{% endif %}{% empty %} · No recorded mapping{% endfor %}
+        </p>{% endfor %}
+      </details>
+    </article>
+  {% endfor %}
+  {% if not review.blockers %}
+    <form method="post">{% csrf_token %}{% include "originating_station_field.html" %}
+      <input type="hidden" name="action" value="confirm">
+      <input type="hidden" name="date" value="{{ selected_date|date:'Y-m-d' }}">
+      <input type="hidden" name="review_token" value="{{ review_token }}">
+      {% if replacing %}<label><input type="checkbox" name="confirm_replacements" required> Replace the existing videos listed above for the included plays.</label>{% endif %}
+      <button type="submit" class="primary">Save videos and review schedule</button>
+    </form>
+  {% endif %}
+  <p><a href="{% url 'schedule-prepare' %}?date={{ selected_date|date:'Y-m-d' }}&amp;target={{ target.pk }}{% for row in rows %}&amp;assignment={{ row.assignment.pk }}&amp;asset_{{ row.assignment.pk }}={{ row.asset.pk }}{% endfor %}">Change selections</a></p>
 {% else %}
-<form method="post" class="stacked-form">{% csrf_token %}{% include "originating_station_field.html" %}<input type="hidden" name="action" value="preview"><input type="hidden" name="date" value="{{ selected_date|date:'Y-m-d' }}"><label>Destination device <select name="target" required>{% if targets|length != 1 %}<option value="">Choose a device</option>{% endif %}{% for target_option in targets %}<option value="{{ target_option.pk }}"{% if target_option.pk == target.pk %} selected{% endif %}>{{ target_option.destination_label }}</option>{% endfor %}</select></label>
-{% for assignment, assets in cycle_options %}<fieldset><legend><label><input type="checkbox" name="assignment" value="{{ assignment.pk }}"{% if assignment.pk|stringformat:'s' in connected_assignments %} checked{% endif %}> {{ assignment.show }} · {{ assignment.episode }} · {{ assignment.premiere_date|default:assignment.week_start }}</label></legend><label>Episode video <select name="asset_{{ assignment.pk }}"><option value="">Choose the reviewed media version</option>{% for asset in assets %}<option value="{{ asset.pk }}">{{ asset.file_name }} · {{ asset.version }} {% if target %}(preparation recorded for this destination; readiness checked on review){% else %}(available media; preparation not confirmed){% endif %}</option>{% empty %}<option value="" disabled>{% if target %}No preparation records linked to this destination{% else %}No media versions recorded{% endif %}</option>{% endfor %}</select></label><p class="helptext">{% if target %}Media with preparation records for this destination is suggested; it may still be waiting or blocked.{% else %}Choose a destination to see media prepared for it; an available version is not proof of readiness.{% endif %} Choose a version explicitly.</p></fieldset>{% empty %}<p>No confirmed premiere cycles. Open a show to plan its premieres.</p><a href="{% url 'show-list' %}">Shows</a>{% endfor %}
-{% if not targets %}<p class="context-card">No destination is configured for this channel. Planning remains available; <a href="{% url 'device-list' %}">Configure a destination</a> when ready to prepare or deliver.</p>{% endif %}<button class="primary" type="submit">Review cycle delivery</button></form>
+  <form method="post" class="stacked-form">{% csrf_token %}{% include "originating_station_field.html" %}
+    <input type="hidden" name="action" value="preview">
+    <input type="hidden" name="date" value="{{ selected_date|date:'Y-m-d' }}">
+    <label>Playback device
+      <select name="target" required>
+        {% if targets|length != 1 %}<option value="">Choose a device</option>{% endif %}
+        {% for target_option in targets %}<option value="{{ target_option.pk }}"{% if target_option.pk == target.pk %} selected{% endif %}>{{ target_option.destination_label }}</option>{% endfor %}
+      </select>
+    </label>
+    {% for assignment, assets in cycle_options %}
+      <fieldset class="list-card">
+        <legend><label class="media-option"><input type="checkbox" name="assignment" value="{{ assignment.pk }}"{% if assignment.pk|stringformat:'s' in connected_assignments %} checked{% endif %}> {{ assignment.show }} · {{ assignment.episode.title }} · {{ assignment.premiere_date|default:assignment.week_start }}</label></legend>
+        {% if assets %}
+          <label>Episode video
+            <select name="asset_{{ assignment.pk }}">
+              <option value="">Choose a video</option>
+              {% for asset in assets %}<option value="{{ asset.pk }}"{% if asset.selected %} selected{% endif %}>{{ asset.file_name }} · {{ asset.get_kind_display }} · {{ asset.version }}{% if target %}{% if asset.destination_job %} · Preparation recorded for {{ target.name }}{% else %} · No preparation recorded for {{ target.name }}{% endif %}{% endif %}</option>{% endfor %}
+            </select>
+          </label>
+        {% else %}
+          <p>This episode has no video in the Library. <a href="{% url 'connected-intake' %}?episode={{ assignment.episode_id }}{% if target %}&amp;target={{ target.pk }}{% endif %}">Add media for this episode</a></p>
+        {% endif %}
+      </fieldset>
+    {% empty %}<p>No episodes planned for this week. <a href="{% url 'show-list' %}">Open a show to plan its premieres</a></p>{% endfor %}
+    {% if not targets %}<p class="context-card">No playback device is configured for this channel. <a href="{% url 'device-list' %}">Set up a device</a></p>
+    {% elif cycle_options %}<button class="primary" type="submit">Review video choices</button>{% endif %}
+  </form>
 {% endif %}
+</div>
 {% endblock %}

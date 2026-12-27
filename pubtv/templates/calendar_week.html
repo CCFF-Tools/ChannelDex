@@ -1,13 +1,13 @@
 {% extends "base.html" %}
-{% block page_title %}{% if view_mode == 'capacity' %}Weekly capacity{% else %}Week plan{% endif %} · ChannelDex{% endblock %}
+{% block page_title %}{% if view_mode == 'capacity' %}Weekly capacity{% else %}Scheduled content{% endif %} · ChannelDex{% endblock %}
 {% block content %}
 <div class="page-heading">
   <p class="eyebrow">Schedule / Week</p>
-  <h1>{% if view_mode == 'capacity' %}Weekly capacity{% else %}Week plan{% endif %}</h1>
+  <h1>{% if view_mode == 'capacity' %}Weekly capacity{% else %}Scheduled content{% endif %}</h1>
   {% if view_mode == 'capacity' %}
-    <p class="lede">A continuous capacity map. Every part of each day is classified as either Available or Reserved; individual scheduled items are intentionally hidden.</p>
+    <p class="lede">See available time and reserved show slots for the week. Choose Scheduled content to see the programs and other items planned for those times.</p>
   {% else %}
-    <p class="lede">Plan the full week: assigned content, unassigned reservations, explicit No program choices, and intentional virtual-channel returns stay visible. Unplanned time is not proof of coverage.</p>
+    <p class="lede">See what’s playing and which shows still need an episode. Planned returns to the virtual channel are labeled separately.</p>
   {% endif %}
 </div>
 <form class="calendar-filter" method="get">
@@ -16,11 +16,12 @@
   <label for="week-view">Week view</label>
   <select id="week-view" name="view">
     <option value="capacity"{% if view_mode == 'capacity' %} selected{% endif %}>Availability and reserved blocks</option>
-    <option value="schedule"{% if view_mode == 'schedule' %} selected{% endif %}>Planned items and coverage</option>
+    <option value="schedule"{% if view_mode == 'schedule' %} selected{% endif %}>Scheduled content</option>
   </select>
   <button type="submit">Apply</button>
 </form>
 {% if alerts %}<aside class="alerts"><h2>Warnings</h2>{% for alert in alerts %}<p>{{ alert }}</p>{% endfor %}</aside>{% endif %}
+<div class="week-scroll" role="region" aria-label="Weekly schedule" tabindex="0">
 <div class="calendar-grid week-grid">
   {% for column in week_columns %}
     <section>
@@ -28,7 +29,7 @@
       {% for item in column.items %}
         {% if item.kind == 'occurrence' %}
           {% with o=item.occurrence %}<article class="week-block scheduled-block">
-            <span class="week-block-time">{{ item.start|date:'g:i a' }} - {{ item.end|date:'g:i a' }}</span>
+            <span class="week-block-time">{% if item.start|date:'Hi' == '0000' and item.end|date:'Hi' == '0000' %}All day{% else %}{{ item.start|date:'g:i a' }} - {{ item.end|date:'g:i a' }}{% endif %}</span>
             <strong>{{ o.display_label }}</strong>
             <span><span class="schedule-context">{{ o.schedule_context }}</span> {{ o.get_item_type_display }}</span>
             <span class="small">Preparation: {{ o.readiness.label }}</span><a href="{% url 'occurrence-workbench' o.pk %}">Review item</a>
@@ -37,7 +38,7 @@
           <article class="capacity-block {{ item.status }}">
             <strong>{{ item.label }}</strong>
             {% if item.show_label %}<span class="capacity-show">{{ item.show_label }}</span>{% endif %}
-            <span class="week-block-time">{{ item.start|date:'g:i a' }} - {{ item.end|date:'g:i a' }}</span>
+            <span class="week-block-time">{% if item.start|date:'Hi' == '0000' and item.end|date:'Hi' == '0000' %}All day{% else %}{{ item.start|date:'g:i a' }} - {{ item.end|date:'g:i a' }}{% endif %}</span>
           </article>
         {% endif %}
       {% empty %}
@@ -45,5 +46,6 @@
       {% endfor %}
     </section>
   {% endfor %}
+</div>
 </div>
 {% endblock %}

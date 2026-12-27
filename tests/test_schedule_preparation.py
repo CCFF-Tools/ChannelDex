@@ -8,7 +8,7 @@ from django.urls import reverse
 from django.utils import timezone
 
 from pubtv.operations.models import (ArtifactRevision, Device, Episode, MediaAsset,
-    MediaBinding, MediaInspection, Occurrence, PublicationJob, SchedulePublicationBatch,
+    MediaBinding, MediaInspection, Occurrence, PreparationBatch, PublicationJob, SchedulePublicationBatch,
     Show, Station, UltraNexusTargetSettings, UploadedOccurrenceCoverage,
     UploadedScheduleRevision, WeeklyEpisodeAssignment)
 from pubtv.operations.schedule_preparation import (SALT, SchedulePreparationError,
@@ -64,6 +64,47 @@ class SchedulePreparationAcceptanceTests(TestCase):
         self.assertFalse(PublicationJob.objects.filter(publication_batch=batch).exists())
         self.assertFalse(ArtifactRevision.objects.filter(publication_batch=batch).exists())
         self.assertIsNone(batch.requested_activation_at)
+
+    def _finish_preparation_after_scheduling(self, *, queued):
+        from pubtv.operations.automation import (
+            publication_cycle_provenance_blockers,
+            publication_snapshot,
+        )
+
+        preparation = PreparationBatch.objects.create(target=self.target)
+        self.asset.local_path = "/private/one.mxf"
+        self.asset.save(update_fields=["local_path"])
+        if queued:
+            item = preparation.items.create(asset=self.asset, selected_input_path=self.asset.local_path)
+        review = self.preview()
+        self.assertNotIn(self.asset.local_path, json.dumps(review["snapshot"]))
+        batch = confirm_schedule_preparation(self.target, [self.choice()], review["snapshot"])
+        if not queued:
+            item = preparation.items.create(asset=self.asset, selected_input_path=self.asset.local_path)
+        self.assertEqual(publication_readiness(batch)["waiting"][0].current_job.pk, item.pk)
+        self.asset.content_identity = item.selected_input_hash = "a" * 64
+        self.asset.save(update_fields=["content_identity"])
+        item.resulting_binding = self.make_ready()
+        item.execution_status = "ready"
+        item.save()
+        self.assertTrue(publication_readiness(batch)["ready"])
+        self.assertEqual(publication_cycle_provenance_blockers(batch), [])
+        verified = publication_snapshot(batch)
+        self.assertEqual(verified["media"][0]["binding_id"], item.resulting_binding_id)
+        item.selected_input_hash = "b" * 64
+        item.save()
+        self.assertNotEqual(publication_snapshot(batch), verified)
+        if queued:
+            self.assertTrue(publication_cycle_provenance_blockers(batch))
+        self.asset.local_path = "/private/another-file.mxf"
+        self.asset.save(update_fields=["local_path"])
+        self.assertTrue(publication_cycle_provenance_blockers(batch))
+
+    def test_plan_then_prepare_preserves_the_review(self):
+        self._finish_preparation_after_scheduling(queued=False)
+
+    def test_queued_job_can_establish_identity_after_scheduling(self):
+        self._finish_preparation_after_scheduling(queued=True)
 
     def test_occurrence_change_after_review_is_stale(self):
         review = self.preview()

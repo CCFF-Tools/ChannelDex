@@ -26,8 +26,14 @@
     }).map(function (option) { return String(option.id); });
   }
 
+  function selectablePremiereDates(choices, showId) {
+    return ((choices || {})[String(showId || '')] || []).filter(function (choice) {
+      return !choice.occupied;
+    }).map(function (choice) { return String(choice.date); });
+  }
+
   var api = {splitPaths: splitPaths, mergePaths: mergePaths, stateFor: stateFor,
-             visibleEpisodeIds: visibleEpisodeIds};
+             visibleEpisodeIds: visibleEpisodeIds, selectablePremiereDates: selectablePremiereDates};
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   if (!root.document) return;
 
@@ -62,27 +68,97 @@
     } finally { chooser.disabled = false; }
   });
 
-  root.document.querySelectorAll('[data-file-row]').forEach(function (row) {
+  var choicesNode = root.document.getElementById('connected-intake-premiere-choices');
+  var choices = choicesNode ? JSON.parse(choicesNode.textContent || '{}') : {};
+  var rows = Array.from(root.document.querySelectorAll('[data-file-row]'));
+  var editor = root.document.getElementById('connected-intake-review-form');
+  var confirmation = root.document.querySelector('[data-confirm-media]');
+  if (editor && confirmation) {
+    // An edit must go through review again, even if the user closes the editor.
+    editor.addEventListener('input', function () {
+      confirmation.querySelector('button').disabled = true;
+      confirmation.querySelector('button').textContent = 'Review your edits below before saving';
+    });
+  }
+
+  rows.forEach(function (row, index) {
     var kind = row.querySelector('[data-kind-select]');
     var episodeFields = row.querySelector('[data-episode-fields]');
     var reusableFields = row.querySelector('[data-reusable-fields]');
+    var newFields = row.querySelector('[data-new-episode]');
     var show = row.querySelector('[data-show-select]');
     var episode = row.querySelector('[data-episode-select]');
-    function syncKind() {
-      var reusable = kind && kind.value === 'reusable';
+    var plan = row.querySelector('[data-plan-toggle]');
+    var premiere = row.querySelector('[data-premiere-select]');
+    var premiereLabel = row.querySelector('[data-premiere-choice]');
+    var help = row.querySelector('[data-premiere-help]');
+    var addSlot = row.querySelector('[data-add-slot]');
+    var encoding = row.querySelector('[data-encoding]');
+    var saved = {};
+    var previousShow = show && show.value;
+
+    function syncFields() {
+      var reusable = kind ? kind.value === 'reusable' : !episodeFields;
       if (episodeFields) episodeFields.hidden = reusable;
-      if (reusableFields) reusableFields.hidden = !reusable;
+      if (reusableFields) {
+        reusableFields.hidden = !reusable;
+        reusableFields.querySelector('input').disabled = !reusable;
+      }
+      if (show) show.required = !reusable;
+      if (episode) {
+        episode.required = !reusable;
+        Array.from(episode.options).forEach(function (option) {
+          option.hidden = Boolean(option.dataset.show) && option.dataset.show !== show.value;
+        });
+        if (episode.selectedOptions[0] && episode.selectedOptions[0].hidden) episode.value = '';
+        newFields.hidden = episode.value !== 'new';
+        newFields.querySelectorAll('input').forEach(function (input) {
+          input.disabled = reusable || newFields.hidden;
+        });
+      }
+      if (plan) {
+        plan.disabled = reusable;
+        var enabled = !reusable && plan.checked;
+        premiereLabel.hidden = !enabled;
+        premiere.required = enabled;
+        premiere.disabled = !enabled;
+        var candidates = choices[show.value] || [];
+        var available = selectablePremiereDates(choices, show.value);
+        help.hidden = !enabled;
+        help.textContent = !show.value ? 'Choose a show to see its premiere dates.'
+          : !candidates.length ? 'Set up a premiere time or uncheck scheduling to save this file now.'
+          : !available.length ? 'All listed dates are taken. Save without scheduling and choose a later date in the Library.'
+          : 'Times are Eastern. Dates already assigned are unavailable.';
+        addSlot.hidden = !enabled || !show.value || candidates.length > 0;
+        if (!addSlot.hidden) addSlot.search = '?show=' + encodeURIComponent(show.value);
+      }
+      if (encoding) {
+        var reuse = row.querySelector('input[value="reuse"]:checked');
+        encoding.hidden = Boolean(reuse);
+      }
     }
-    function syncEpisodes() {
-      if (!show || !episode) return;
-      Array.from(episode.options).forEach(function (option) {
-        option.hidden = Boolean(option.dataset.show) && option.dataset.show !== show.value;
+    function changeShow() {
+      if (previousShow) saved[previousShow] = premiere.value;
+      var candidates = choices[show.value] || [];
+      premiere.textContent = '';
+      premiere.add(new Option(candidates.length ? 'Choose an available premiere' : 'No premiere dates configured', ''));
+      candidates.forEach(function (candidate) {
+        var option = new Option(candidate.label + ' · ' + candidate.reason +
+          (candidate.recommended ? ' (recommended)' : ''), candidate.date);
+        option.disabled = candidate.occupied;
+        premiere.add(option);
       });
-      var selected = episode.options[episode.selectedIndex];
-      if (selected && selected.hidden) episode.value = '';
+      var available = selectablePremiereDates(choices, show.value);
+      var used = rows.slice(0, index).filter(function (other) {
+        var otherShow = other.querySelector('[data-show-select]');
+        return otherShow && otherShow.value === show.value && other.querySelector('[data-plan-toggle]:checked');
+      }).map(function (other) { return other.querySelector('[data-premiere-select]').value; });
+      premiere.value = available.includes(saved[show.value]) ? saved[show.value]
+        : available.find(function (value) { return !used.includes(value); }) || '';
+      previousShow = show.value;
     }
-    if (kind) kind.addEventListener('change', syncKind);
-    if (show) show.addEventListener('change', syncEpisodes);
-    syncKind(); syncEpisodes();
+    if (show && premiere) show.addEventListener('change', changeShow);
+    row.addEventListener('change', syncFields);
+    syncFields();
   });
 })(typeof window !== 'undefined' ? window : globalThis);

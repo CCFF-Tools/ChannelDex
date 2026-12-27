@@ -10,7 +10,7 @@ from django.contrib import messages
 from django.core import signing
 from django.core.exceptions import ValidationError
 from django.db import transaction
-from django.db.models import F
+from django.db.models import F, Max, Q
 from django.shortcuts import render, redirect
 from django.utils import timezone
 
@@ -61,6 +61,37 @@ def _asset_snapshot(asset):
             "pk", "selected_input_hash", "batch__target_id"))}
 
 
+def _planned_video(asset, job):
+    """Capture what the operator chose, independently of later worker progress."""
+    if asset is None:
+        return None
+    return {"id": asset.pk, "asset_id": str(asset.asset_id), "episode_id": asset.episode_id,
+        "version": asset.version, "file_name": asset.file_name, "kind": asset.kind,
+        "source_reference_hash": canonical_hash([asset.smb_reference, asset.local_path]),
+        "content_identity": asset.content_identity,
+        "job": None if not job else {"id": job.pk, "target": job.batch.target_id,
+            "asset": job.asset_id, "path_hash": canonical_hash(job.selected_input_path),
+            "encode": job.encode_before_transfer, "size": job.reviewed_file_size,
+            "mtime": job.reviewed_mtime_ns, "input_hash": job.selected_input_hash}}
+
+
+def matches_planned_video(choice):
+    reviewed = choice.reviewed_snapshot.get("asset") or {}
+    if "inputs" in reviewed:
+        # Previously saved reviews keep their original verification contract.
+        return reviewed == _asset_snapshot(choice.asset)
+    current = _planned_video(choice.asset, choice.preparation_item)
+    # The worker may establish a previously unknown source identity. A recorded
+    # digest, file choice, or selected preparation contract may never change.
+    if not reviewed.get("content_identity"):
+        current["content_identity"] = ""
+    if current["job"] and reviewed.get("job") and not reviewed["job"].get("input_hash"):
+        if current["job"]["input_hash"] and current["job"]["input_hash"] != choice.asset.content_identity:
+            return False
+        current["job"]["input_hash"] = ""
+    return reviewed == current
+
+
 def cycle_occurrences(assignment, **kwargs):
     return list(assignment.occurrences.select_related("asset", "station").order_by("starts_at", "pk"))
 
@@ -78,11 +109,12 @@ def media_readiness(asset, target):
 
 
 def prepared_asset_suggestions(assignment, target):
-    """Return exact prepared assets first; never infer a newer unrelated file."""
-    return list(MediaAsset.objects.filter(
-        episode_id=assignment.episode_id,
-        preparation_batch_items__batch__target=target,
-    ).distinct().order_by("-preparation_batch_items__pk", "-pk"))
+    """Prefer versions with destination jobs, while allowing planning before preparation."""
+    return (MediaAsset.objects.filter(episode_id=assignment.episode_id)
+            .filter(Q(station_id=assignment.show.station_id) | Q(station__isnull=True))
+            .annotate(destination_job=Max("preparation_batch_items__pk",
+                filter=Q(preparation_batch_items__batch__target=target)))
+            .order_by(F("destination_job").desc(nulls_last=True), "-pk"))
 
 
 def preview_schedule_preparation(target, selections, *, now=None):
@@ -121,7 +153,7 @@ def preview_schedule_preparation(target, selections, *, now=None):
         rows.append(PreparationRow(assignment, asset, tuple(use), tuple(skip),
             "ready" if ready else "waiting", tuple(errors), tuple(entries), job))
         included.extend(use); excluded.extend(skip); blockers.extend(errors)
-        snapshots.append({"assignment": _assignment_snapshot(assignment), "asset": _asset_snapshot(asset),
+        snapshots.append({"assignment": _assignment_snapshot(assignment), "asset": _planned_video(asset, job),
             "occurrences": [{"id": entry["occurrence"].pk, "revision": entry["occurrence"].revision,
                 "reason": entry["reason"], "mappings": entry["mappings"]} for entry in entries]})
     if not rows:
@@ -179,7 +211,7 @@ def confirm_schedule_preparation(target, selections, reviewed_snapshot, *, actor
             asset=row.asset, preparation_item=row.job, reviewed_snapshot={
                 "review_hash": reviewed_snapshot["hash"], "assignment": _assignment_snapshot(row.assignment),
                 "target_settings": reviewed_snapshot["target_settings"],
-                "asset": _asset_snapshot(row.asset),
+                "asset": _planned_video(row.asset, row.job),
                 "occurrences": [{"id": o.pk, "revision": o.revision} for o in row.occurrences]})
     audit("create", "SchedulePublicationBatch", batch, "Reviewed confirmed cycles and exact media versions", actor)
     return batch
@@ -188,6 +220,8 @@ def confirm_schedule_preparation(target, selections, reviewed_snapshot, *, actor
 def publication_readiness(batch):
     choices = list(batch.cycle_selections.select_related("asset", "assignment__episode", "preparation_item"))
     waiting = [choice for choice in choices if not schedule_ready_binding(choice.asset, batch.target)]
+    for choice in waiting:
+        choice.current_job = choice.asset.preparation_batch_items.filter(batch__target=batch.target).order_by("-pk").first()
     return {"label": "Waiting for media" if waiting else "Media ready" if choices else "Selected changes",
         "waiting": waiting, "ready": not waiting}
 
@@ -262,14 +296,20 @@ def schedule_prepare(request):
                 choices = _choices_from_ids(payload["ids"], payload["assets"], station=station)
                 batch = confirm_schedule_preparation(target, choices, payload["snapshot"],
                     review_token=payload["uuid"], confirm_replacements=request.POST.get("confirm_replacements") == "on")
-                messages.success(request, "Reviewed schedule plan saved. Waiting media can finish independently; delivery remains attended.")
-                return redirect(f"/schedule/delivery/?batch={batch.pk}&date={selected_date.isoformat()}#publication-{batch.pk}")
+                messages.success(request, "Video choices saved. No schedule was sent.")
+                return redirect(f"/schedule/publish/?batch={batch.pk}&date={selected_date.isoformat()}#publication-{batch.pk}")
             target = Device.objects.get(pk=request.POST.get("target"), station=station)
             ids = request.POST.getlist("assignment")
             assets = {str(pk): request.POST.get(f"asset_{pk}") for pk in ids}
+            if not ids:
+                raise SchedulePreparationError("Select at least one episode to review.")
+            if not all(assets.values()):
+                raise SchedulePreparationError("Choose a video for each selected episode.")
             choices = _choices_from_ids(ids, assets, station=station)
             review = preview_schedule_preparation(target, choices)
-            context.update(target=target, review=review, rows=review["rows"], review_token=signing.dumps({
+            context.update(target=target, review=review, rows=review["rows"],
+                replacing=any(e["replacement"] and e["reason"] == "Included" for row in review["rows"] for e in row.entries),
+                review_token=signing.dumps({
                 "target_id": target.pk, "ids": ids, "assets": assets,
                 "snapshot": review["snapshot"], "uuid": str(uuid.uuid4())}, salt=SALT))
             return render(request, "schedule_preparation.html", context)
@@ -285,8 +325,15 @@ def schedule_prepare(request):
         context["target"] = requested_target
     elif requested_target_id:
         context["error"] = "Choose a destination configured for the current channel."
-    context["cycle_options"] = [(a, prepared_asset_suggestions(a, requested_target) if requested_target else MediaAsset.objects.filter(episode=a.episode).order_by("-pk")) for a in assignments]
     context["connected_assignments"] = request.POST.getlist("assignment") if request.method == "POST" else request.GET.getlist("assignment")
+    assignments.sort(key=lambda a: str(a.pk) not in context["connected_assignments"])
+    context["cycle_options"] = []
+    for assignment in assignments:
+        assets = list(prepared_asset_suggestions(assignment, requested_target))
+        selected_asset = request.POST.get(f"asset_{assignment.pk}") or request.GET.get(f"asset_{assignment.pk}")
+        for asset in assets:
+            asset.selected = str(asset.pk) == selected_asset
+        context["cycle_options"].append((assignment, assets))
     if request.method == "GET" and context["connected_assignments"]:
         available = {str(assignment.pk) for assignment in assignments}
         if any(value not in available for value in context["connected_assignments"]):

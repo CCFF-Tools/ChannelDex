@@ -7,7 +7,7 @@ token, snapshot, or operation gates owned by those services.
 from __future__ import annotations
 
 from datetime import date
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from django.utils import timezone
 
@@ -17,13 +17,20 @@ from .publication_review import publication_review
 UNSUPPORTED_TYPES = {"live"}
 
 
+def station_zone(station):
+    try:
+        return ZoneInfo(station.timezone)
+    except (AttributeError, ValueError, ZoneInfoNotFoundError):
+        return ZoneInfo("America/Detroit")
+
+
 def occurrence_blockers(occurrence):
     blockers = []
     if occurrence.item_type in UNSUPPORTED_TYPES:
         blockers.append("Live entries require attended handling and are not supported by schedule publication")
     if occurrence.item_type in {"episode", "media", "station_id", "psa", "filler"} and not occurrence.asset_id:
         blockers.append("No media is attached to this occurrence")
-    zone = ZoneInfo(getattr(getattr(occurrence, "station", None), "timezone", "America/Detroit"))
+    zone = station_zone(getattr(occurrence, "station", None))
     start = occurrence.starts_at.astimezone(zone)
     end = occurrence.ends_at.astimezone(zone)
     if start.date() != end.date():
@@ -31,6 +38,61 @@ def occurrence_blockers(occurrence):
     if getattr(start, "fold", 0) or getattr(end, "fold", 0) or start.utcoffset() != end.utcoffset():
         blockers.append("Occurrence falls in an ambiguous DST hour")
     return blockers
+
+
+def review_issues(preview, *, target, configured):
+    """Link each problem to the smallest useful correction, once per shared video."""
+    from django.urls import reverse
+
+    issues = {}
+    explained = set()
+    now = timezone.now()
+    for row in preview.get("rows", []):
+        play = row["occurrence"]
+        if play is None:
+            continue
+        for reason in row["blockers"]:
+            explained.add(f"{play.label}: {reason}")
+            key = (play.pk, reason)
+            label = str(play)
+            url = reverse("occurrence-workbench", args=[play.pk])
+            action = "Review play"
+            if reason == "media asset is not assigned":
+                if "unassigned episode" in row["blockers"]:
+                    continue
+                if (play.weekly_assignment_id and play.episode_id and not play.is_exception
+                        and play.status == "planned" and play.starts_at > now
+                        and play.weekly_assignment.episode_id == play.episode_id):
+                    key = ("assignment", play.weekly_assignment_id)
+                    label = f"{play.show} · {play.episode.title} · {play.weekly_assignment.premiere_date or play.weekly_assignment.week_start}"
+                    day = play.starts_at.astimezone(station_zone(target.station)).date()
+                    url = (reverse("schedule-prepare") + f"?date={day}&target={target.pk}"
+                           f"&assignment={play.weekly_assignment_id}")
+                    action = "Choose a video for the episode and repeats"
+                else:
+                    url = reverse("occurrence-edit", args=[play.pk]) + "#id_asset"
+                    action = "Choose a video"
+                reason = "No video selected"
+            elif reason == "unassigned episode":
+                url = reverse("occurrence-edit", args=[play.pk]) + "#id_episode"
+                action = "Choose an episode"
+                reason = "No episode selected"
+            elif reason == "verified media transfer is missing":
+                key = ("transfer", play.asset_id)
+                label = play.asset.file_name
+                job = play.asset.preparation_batch_items.filter(batch__target=target).order_by("-pk").first()
+                if job:
+                    url = reverse("media-queue") + f"#item-{job.pk}"
+                    action = "Check preparation"
+                elif not configured:
+                    url = reverse("device-settings", args=[target.pk])
+                    action = "Set up the playback device"
+                else:
+                    url = reverse("connected-intake") + f"?asset={play.asset_id}&target={target.pk}"
+                    action = "Prepare video"
+                reason = f"Transfer to {target.name} hasn’t been verified"
+            issues[key] = {"label": label, "reason": reason, "action": action, "url": url}
+    return list(issues.values()), [text for text in preview["blockers"] if text not in explained]
 
 
 def selection_binding(batch):
@@ -113,7 +175,7 @@ def work_view(request):
     return render(request, "work.html", context)
 
 
-def build_publication_workspace(*, station=None, selected_dates=None, device=None):
+def build_publication_workspace(*, station=None, selected_dates=None, device=None, include_reviews=True):
     """Return pending publication reviews and explicit unsupported blockers."""
     if station is None:
         return {"batches": [], "unbatched_occurrences": [], "has_blockers": False}
@@ -124,6 +186,7 @@ def build_publication_workspace(*, station=None, selected_dates=None, device=Non
     batches = []
     selected_dates = ({d if isinstance(d, date) else date.fromisoformat(str(d)) for d in selected_dates}
                       if selected_dates else None)
+    zone = station_zone(station)
     # Surface planned occurrences that are not yet bound to a publication
     # batch.  The existing create_publication form remains responsible for
     # creating the immutable selection records.
@@ -139,13 +202,16 @@ def build_publication_workspace(*, station=None, selected_dates=None, device=Non
     # Pending changes include revised/cancelled plays; the operation review
     # decides add/move/replace/delete against the captured controller schedule.
     unbatched = [o for o in pending.select_related("station", "show", "episode", "asset").order_by("starts_at", "pk")
-                 if o.pk not in bound and (selected_dates is None or o.starts_at.date() in selected_dates)]
+                 if o.pk not in bound and (selected_dates is None or o.starts_at.astimezone(zone).date() in selected_dates)]
     for occurrence in unbatched:
         occurrence.publication_blockers = occurrence_blockers(occurrence) if occurrence.status == "planned" else []
+    # The picker only lists pending plays. Verify files when opening an individual review.
+    if not include_reviews:
+        qs = qs.none()
     for batch in qs.exclude(status="cancelled").order_by("created_at", "pk"):
         selections = list(batch.occurrence_selections.all())
         if selected_dates:
-            selections = [s for s in selections if s.occurrence.starts_at.date() in selected_dates]
+            selections = [s for s in selections if s.occurrence.starts_at.astimezone(zone).date() in selected_dates]
         blockers = selection_binding(batch)
         for selection in selections:
             if selection.operation != "delete":

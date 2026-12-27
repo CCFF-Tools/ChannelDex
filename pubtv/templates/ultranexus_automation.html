@@ -1,47 +1,171 @@
 {% extends "base.html" %}
-{% block page_title %}Schedule delivery{% endblock %}
+{% block page_title %}{% if focused_batch %}Review selected schedule changes{% else %}Schedule delivery{% endif %} · ChannelDex{% endblock %}
 {% block content %}
-<div class="page-heading"><p class="eyebrow">Schedule / UltraNEXUS</p><h1>Review pending schedule changes</h1><p class="lede">Choose planned plays, review changes for the selected device, and follow publication through verified activation.</p><p><a class="button-link" href="{% url 'schedule' %}">Back to schedule</a> <a class="button-link" href="{% url 'connected-intake' %}">Add media</a> <a class="button-link" href="{% url 'media-queue' %}">Preparation activity</a></p></div>
-<ol class="delivery-progress" aria-label="Schedule delivery stages"><li>Review changes</li><li>Generate and validate</li><li>Stage upload</li><li>Confirm activation</li><li>Record independent confirmation</li></ol>
-<section class="list-card"><h2>Choose changes to review</h2><form method="post" class="stacked-form">{% csrf_token %}{% include "originating_station_field.html" %}<input type="hidden" name="action" value="create_publication">{{ publication_form.non_field_errors }}<label for="id_target">Playback device</label>{{ publication_form.target }}{{ publication_form.target.errors }}<label for="id_occurrences">Planned plays</label>{{ publication_form.occurrences }}{{ publication_form.occurrences.errors }}<input type="hidden" name="workflow_mode" value="selected_changes"><input type="hidden" name="reconciliation_mode" value="preserve"><p>Other device schedule entries are preserved. Unsupported plays show their blockers before publication.</p><button type="submit">Review selected changes</button></form></section>
-<section class="list-card">
-  <h2>Publication progress</h2>
-
-  {% if publication_workspace %}<section aria-label="Pending schedule changes"><h3>Pending schedule changes</h3>{% for occurrence in publication_workspace.unbatched_occurrences %}<article class="list-card"><div><a href="{% url 'occurrence-workbench' occurrence.pk %}"><strong>{{ occurrence.display_label }}</strong></a><p>{{ occurrence.starts_at|date:'D, M j, Y g:i a T' }} · {{ occurrence.get_status_display }}</p><span class="muted">Publication review needed{% if occurrence.status != 'planned' %} – review removal from the device{% endif %}.</span>{% for blocker in occurrence.publication_blockers %}<p role="alert">{{ blocker }}</p>{% endfor %}</div></article>{% empty %}<p>No pending plays outside the publication reviews below.</p>{% endfor %}{% for entry in publication_workspace.batches %}{% for blocker in entry.blockers %}<p role="alert">Review {{ entry.batch.pk }} · {{ entry.batch.target }}: {{ blocker.reason }}</p>{% endfor %}<p>Review {{ entry.batch.pk }} · {{ entry.batch.target }} · {{ entry.state }}{% if entry.state == 'independently verified' %} (independent activation evidence recorded){% endif %}</p>{% endfor %}</section>{% endif %}
-
-  {% for card in publication_cards %}{% with batch=card.batch %}
-  <article id="publication-{{ batch.pk }}"><h3>Batch {{ batch.pk }} · {{ batch.target }}</h3>
-    <p><strong data-publication-readiness="{{ batch.pk }}">{{ card.readiness.label }}</strong>{% for choice in card.readiness.waiting %} · {{ choice.assignment.episode }}{% if choice.preparation_item_id %} <a href="{% url 'media-queue' %}#item-{{ choice.preparation_item_id }}">View media job</a>{% endif %}{% endfor %}</p>
-    <p>{{ batch.get_workflow_mode_display }} · {{ batch.get_reconciliation_mode_display }} · Delivery approval: {{ batch.approval_2_status }} · Airing is not inferred from activation</p>
-    {% if batch.guided_delivery %}
-    <p>This saved delivery has an exact-file review in progress. <a class="button-link primary" href="{% url 'schedule-publish' %}?guided={{ batch.guided_delivery.pk }}">Continue saved delivery</a></p>
+<div class="schedule-review">
+  <div class="page-heading">
+    <p class="eyebrow">Schedule</p>
+    <h1>{% if focused_batch %}Review selected schedule changes{% else %}Review pending schedule changes{% endif %}</h1>
+    {% if focused_batch %}
+      <a href="{% url 'schedule-publish' %}">All schedule reviews</a>
     {% else %}
-    <details><summary>Review events and controller mappings ({{ batch.occurrence_selections.count }})</summary>
-    {% for selection in batch.occurrence_selections.all %}
+      <p class="lede">Choose the plays to compare with a playback device. You’ll approve the changes separately before delivery.</p>
+    {% endif %}
+  </div>
+  {% if not focused_batch %}
+    {% if preparation_form.errors %}<div role="alert">{{ preparation_form.errors }} <a href="{% url 'connected-intake' %}">Review media choices</a></div>{% endif %}
+    <form method="post" class="list-card stacked-form">
+      {% csrf_token %}{% include "originating_station_field.html" %}
+      <h2>Choose changes to review</h2>
+      {% if selected_week %}<p>Week of {{ selected_week|date:'M j, Y' }} · <a href="{% url 'schedule-publish' %}">Show all dates</a></p>{% endif %}
+      {{ publication_form.non_field_errors }}
+      <label for="id_target">Playback device</label>{{ publication_form.target }}{{ publication_form.target.errors }}
+      <fieldset class="play-picker"><legend>Planned plays</legend>
+        {{ publication_form.occurrences.errors }}
+        <div class="play-list">
+          {% for option in publication_form.occurrences %}
+            <label class="media-option"><input type="checkbox" name="occurrences" value="{{ option.data.value }}"{% if option.data.selected %} checked{% endif %}> {{ option.choice_label }}{% if option.data.value.instance.status != 'planned' %} · {{ option.data.value.instance.get_status_display }}{% endif %}</label>
+          {% empty %}<p>No plays to review. <a href="{% url 'schedule' %}">Open the schedule</a></p>{% endfor %}
+        </div>
+      </fieldset>
+      <input type="hidden" name="action" value="create_publication">
+      <input type="hidden" name="workflow_mode" value="selected_changes">
+      <input type="hidden" name="reconciliation_mode" value="preserve">
+      <p class="helptext">Other device entries will stay in place.</p>
+      {% if not targets %}<a href="{% url 'device-list' %}">Set up a playback device</a>
+      {% elif publication_form.occurrences.field.queryset %}<button class="primary" type="submit">Review selected changes</button>{% endif %}
+    </form>
+    {% if publication_cards %}
+      <h2>Saved reviews</h2>
+      {% for card in publication_cards %}{% with batch=card.batch %}
+        <article class="list-card" id="publication-{{ batch.pk }}">
+          <h3>{{ batch.target }} · {{ batch.created_at|date:'M j, Y g:i a' }}</h3>
+          <p>{{ card.selected_plays|length }} play{{ card.selected_plays|length|pluralize }} · {{ batch.get_status_display }}</p>
+          {% if batch.guided_delivery %}<a href="{% url 'schedule-publish' %}?guided={{ batch.guided_delivery.pk }}">Continue saved delivery</a>
+          {% else %}<a href="{% url 'schedule-publish' %}?batch={{ batch.pk }}#publication-{{ batch.pk }}">Open review</a>{% endif %}
+        </article>
+      {% endwith %}{% endfor %}
+    {% endif %}
+    <details class="advanced"><summary>Pending schedule changes and preparation</summary>
+      {% for occurrence in publication_workspace.unbatched_occurrences %}
+        <p><a href="{% url 'occurrence-workbench' occurrence.pk %}">{{ occurrence.display_label }}</a> · {{ occurrence.starts_at|date:'D, M j, Y g:i a' }} · {{ occurrence.get_status_display }}</p>
+        {% for blocker in occurrence.publication_blockers %}<p>{{ blocker }}</p>{% endfor %}
+      {% empty %}<p>No pending plays outside the reviews above.</p>{% endfor %}
+      <a href="{% url 'media-queue' %}">Preparation activity</a> · <a href="{% url 'connected-intake' %}">Add media</a>
+    </details>
+    <details class="advanced"{% if advanced_review %} open{% endif %}><summary>Schedule delivery stages and device qualification</summary>
+      <ol><li>Review changes</li><li>Generate and validate</li><li>Stage upload</li><li>Confirm activation</li><li>Record independent confirmation</li></ol>
+      <h3>Full-week reconciliation</h3>
+      <p>Full-week reconciliation replaces the selected week under existing device safeguards.</p>
+      <form method="post" class="stacked-form">{% csrf_token %}{% include "originating_station_field.html" %}
+        <input type="hidden" name="action" value="create_publication">
+        <input type="hidden" name="advanced" value="1">
+        {{ advanced_publication_form.as_p }}
+        <button type="submit">Review schedule</button>
+      </form>
+      <h3>Device qualification</h3>{% for gate in research_gates %}<p>{{ gate.key }} · {{ gate.status }} {{ gate.evidence }}</p>{% empty %}<p>No qualification evidence recorded. Device delivery remains blocked.</p>{% endfor %}
+    </details>
+  {% else %}
+    {% for card in publication_cards %}{% with batch=card.batch step=card.next_action_code %}
+      <article id="publication-{{ batch.pk }}" class="list-card">
+        <h2>{{ batch.target }}</h2>
+        <h3>Selected plays</h3>
+        <ul>{% for selection in card.selected_plays %}
+          <li>{{ selection.get_operation_display }} · <a href="{% url 'occurrence-workbench' selection.occurrence.pk %}">{{ selection.occurrence }}</a></li>
+        {% empty %}<li>No plays selected.</li>{% endfor %}</ul>
+        {% if card.publication_review.diff %}{% include "ultranexus_publication_review.html" with review=card.publication_review %}{% endif %}
+        <div class="review-step">
+          <p><strong>{% if step == 'done' or step == 'cancelled' %}Status{% else %}Next action:{% endif %}</strong> {{ card.next_action }}</p>
+          {% for choice in card.readiness.waiting %}
+            <p>{{ choice.assignment.episode.title }} · {{ choice.asset.file_name }}
+              {% if choice.current_job %} · {{ choice.current_job.get_execution_status_display }} · <a href="{% url 'media-queue' %}#item-{{ choice.current_job.pk }}">View media job</a>
+              {% elif not card.device_configured %}<a href="{% url 'device-settings' batch.target_id %}">Set up the playback device</a>
+              {% else %}<a href="{% url 'connected-intake' %}?asset={{ choice.asset_id }}&amp;target={{ batch.target_id }}">Prepare video</a>{% endif %}
+            </p>
+          {% endfor %}
+          {% for issue in card.issues %}
+            <p>{{ issue.label }} · {{ issue.reason }}<br><a href="{{ issue.url }}">{{ issue.action }}</a></p>
+          {% endfor %}
+          {% if step == 'settings' and card.blockers %}<details><summary>Missing settings</summary>{% endif %}
+          {% for blocker in card.blockers %}<p>{{ blocker }}</p>{% endfor %}
+          {% if step == 'settings' and card.blockers %}</details>{% endif %}
+          {% if step == 'settings' %}<a class="button-link primary" href="{% url 'device-settings' batch.target_id %}">Check device settings</a>
+          {% elif step == 'review_again' or step == 'cancelled' %}<a class="button-link primary" href="{% url 'schedule-publish' %}">Start a new review</a>
+          {% elif step == 'blocked' %}
+            {% if not card.issues and not card.readiness.waiting %}<a href="{% url 'schedule-publish' %}">Check saved reviews</a>{% endif %}
+          {% elif step == 'refresh' %}<a class="button-link primary" href="{% url 'schedule-publish' %}?batch={{ batch.pk }}#publication-{{ batch.pk }}">Refresh this review</a>
+          {% elif step == 'troubleshoot' %}<a href="#technical-review-{{ batch.pk }}">Check delivery and recovery details</a>
+          {% elif step != 'done' %}
+            <form method="post" class="stacked-form">
+              {% csrf_token %}{% include "originating_station_field.html" %}
+              <input type="hidden" name="batch" value="{{ batch.pk }}">
+              {% if step == 'activate' or step == 'observe' %}
+                <input type="hidden" name="operation_id" value="{{ card.operation.pk }}">
+                <input type="hidden" name="operation_state" value="{{ card.operation.state }}">
+              {% endif %}
+              {% if step == 'nmg' %}
+                <button class="primary" name="action" value="generate_nmg">Generate reviewed schedule file</button>
+              {% elif step == 'pull' %}
+                <button class="primary" name="action" value="review_publication">Compare with current device schedule</button>
+              {% elif step == 'bin' %}
+                {% if card.auto_pull_on_generation %}<p>Your settings also request a fresh copy of the device schedule before generation.</p>{% endif %}
+                <button class="primary" name="action" value="generate_bin">Generate delivery file</button>
+              {% elif step == 'approve' and card.publication_review.review_token %}
+                <input type="hidden" name="review_token" value="{{ card.publication_review.review_token }}">
+                <p>Approval saves your decision. Sending the schedule to the device is a separate step.</p>
+                <button class="primary" name="action" value="approve_publication">Approve reviewed changes</button>
+              {% elif step == 'stage' %}
+                <input type="hidden" name="approval_hash" value="{{ batch.approval_2_hash }}">
+                <input type="hidden" name="expected_hash" value="{{ card.bin_artifact.content_hash }}">
+                <label><input type="checkbox" name="confirm_stage" required> Keep a recovery copy and stage this file on {{ batch.target }}.</label>
+                <button class="primary" name="action" value="stage_publication">Stage reviewed delivery file</button>
+              {% elif step == 'activate' %}
+                <input type="hidden" name="expected_hash" value="{{ card.operation.artifact.content_hash }}">
+                <label><input type="checkbox" name="confirm_activate" required> Replace the active schedule on {{ batch.target }} and send one LOADSCH command.</label>
+                <button class="primary" name="action" value="activate_publication">Activate reviewed schedule</button>
+              {% elif step == 'observe' %}
+                <input type="hidden" name="expected_hash" value="{{ card.operation.artifact.content_hash }}">
+                <label>Independent device evidence (local JSON file) <input name="evidence_file" required></label>
+                <label><input type="checkbox" name="confirm_observation" required> I verified that this device activated this exact file.</label>
+                <button class="primary" name="action" value="observe_publication">Record device confirmation</button>
+              {% endif %}
+            </form>
+          {% endif %}
+        </div>
+        {% if card.operation %}
+          <details id="technical-review-{{ batch.pk }}"{% if step == 'troubleshoot' %} open{% endif %}>
+            <summary>Delivery and recovery details</summary>
+            <p>Operation {{ card.operation.pk }} · {{ card.operation.get_state_display }}</p>
+            <p>Delivery file SHA-256 · <code>{{ card.operation.artifact.content_hash }}</code></p>
+            <p>Recovery file SHA-256 · <code>{{ card.operation.rollback_hash }}</code></p>
+            {% if card.can_rollback %}
+              <form method="post">{% csrf_token %}{% include "originating_station_field.html" %}
+                <input type="hidden" name="batch" value="{{ batch.pk }}"><input type="hidden" name="rollback_hash" value="{{ card.operation.rollback_hash }}">
+                <input type="hidden" name="operation_id" value="{{ card.operation.pk }}">
+                <input type="hidden" name="operation_state" value="{{ card.operation.state }}">
+                <label><input type="checkbox" name="confirm_rollback" required> Restore this backup and send one LOADSCH command.</label>
+                <button name="action" value="rollback_publication">Confirm rollback</button>
+              </form>
+            {% endif %}
+          </details>
+        {% endif %}
+        {% if not card.operation and batch.status != 'cancelled' %}
+          <details><summary>Edit change types and device mappings</summary>
+            {% for selection in card.selected_plays %}
     <form method="post" class="inline-details">{% csrf_token %}{% include "originating_station_field.html" %}<input type="hidden" name="action" value="set_publication_change"><input type="hidden" name="selection" value="{{ selection.pk }}"><span>{{ selection.occurrence }}</span><label>Change <select name="operation"><option value="add"{% if selection.operation == 'add' %} selected{% endif %}>Add</option><option value="move"{% if selection.operation == 'move' %} selected{% endif %}>Move</option><option value="replace"{% if selection.operation == 'replace' %} selected{% endif %}>Replace</option><option value="delete"{% if selection.operation == 'delete' %} selected{% endif %}>Delete</option></select></label><label>Source BIN slot <input name="source_bin_slot" type="number" min="0" max="2999" value="{{ selection.source_bin_slot|default_if_none:'' }}"></label><label>Source record SHA-256 <input name="source_bin_record_hash" size="68" maxlength="64" value="{{ selection.source_bin_record_hash }}"></label><button type="submit">Save change</button></form>
-    {% endfor %}</details>
-    <form method="post" style="display:inline">{% csrf_token %}{% include "originating_station_field.html" %}<input type="hidden" name="action" value="generate_nmg"><input type="hidden" name="batch" value="{{ batch.pk }}"><button type="submit"{% if not card.readiness.ready %} disabled{% endif %}>Generate reviewed NMG</button></form>
-    <form method="post" style="display:inline">{% csrf_token %}{% include "originating_station_field.html" %}<input type="hidden" name="action" value="generate_bin"><input type="hidden" name="batch" value="{{ batch.pk }}"><button type="submit"{% if not card.readiness.ready %} disabled{% endif %}>Queue paired BIN generation</button></form>
-    <form method="post" style="display:inline">{% csrf_token %}{% include "originating_station_field.html" %}<input type="hidden" name="action" value="review_publication"><input type="hidden" name="batch" value="{{ batch.pk }}"><button type="submit">Pull current schedule</button></form>
-    {% include "ultranexus_publication_review.html" with review=card.publication_review %}
-    <form method="post">{% csrf_token %}{% include "originating_station_field.html" %}<input type="hidden" name="action" value="approve_publication"><input type="hidden" name="batch" value="{{ batch.pk }}"><input type="hidden" name="review_token" value="{{ card.publication_review.review_token }}"><button type="submit"{% if not card.publication_review.review_token %} disabled{% endif %}>Approve these reviewed changes</button></form>
-    {% if batch.status != 'cancelled' %}<form method="post">{% csrf_token %}{% include "originating_station_field.html" %}<input type="hidden" name="action" value="cancel_publication"><input type="hidden" name="batch" value="{{ batch.pk }}"><button type="submit">Cancel before commitment</button></form>{% endif %}
-    {% if card.bin_artifact %}<p>Reviewed BIN SHA-256: <code>{{ card.bin_artifact.content_hash }}</code></p>{% endif %}
-    {% if card.bin_artifact and batch.approval_2_status == 'approved' and not card.operation %}
-    <form method="post" class="stacked-form">{% csrf_token %}{% include "originating_station_field.html" %}<input type="hidden" name="action" value="stage_publication"><input type="hidden" name="batch" value="{{ batch.pk }}"><input type="hidden" name="expected_hash" value="{{ card.bin_artifact.content_hash }}"><label><input type="checkbox" name="confirm_stage" required> Stage this BIN on the selected controller after capturing the known-good schedule</label><button type="submit">Stage reviewed BIN</button></form>
-    {% endif %}
-    {% if card.operation %}<p>Delivery operation {{ card.operation.pk }}: <strong>{{ card.operation.state }}</strong>. Known-good SHA-256: <code>{{ card.operation.rollback_hash }}</code></p>{% endif %}
-    {% if card.operation.state == 'staged' %}
-    <form method="post" class="stacked-form">{% csrf_token %}{% include "originating_station_field.html" %}<input type="hidden" name="action" value="activate_publication"><input type="hidden" name="batch" value="{{ batch.pk }}"><input type="hidden" name="expected_hash" value="{{ card.bin_artifact.content_hash }}"><label><input type="checkbox" name="confirm_activate" required> Replace the active BIN and send one LOADSCH now; the known-good revision above is retained for rollback</label><button type="submit">Confirm replacement and activate</button></form>
-    {% elif card.operation.state == 'activation_acknowledged' %}
-    <form method="post" class="stacked-form">{% csrf_token %}{% include "originating_station_field.html" %}<input type="hidden" name="action" value="observe_publication"><input type="hidden" name="batch" value="{{ batch.pk }}"><input type="hidden" name="expected_hash" value="{{ card.bin_artifact.content_hash }}"><label>Private independent controller evidence JSON file <input name="evidence_file" required></label><p>Include target_id, artifact_sha256, schedule_path, status "observed_active", observed_at, and source.</p><label><input type="checkbox" name="confirm_observation" required> I observed that this controller accepted and activated this exact candidate</label><button type="submit">Record activation observation</button></form>
-    {% endif %}
-    {% if card.can_rollback %}
-    <form method="post" class="stacked-form">{% csrf_token %}{% include "originating_station_field.html" %}<input type="hidden" name="action" value="rollback_publication"><input type="hidden" name="batch" value="{{ batch.pk }}"><input type="hidden" name="rollback_hash" value="{{ card.operation.rollback_hash }}"><label><input type="checkbox" name="confirm_rollback" required> Restore this known-good BIN and send one LOADSCH</label><button type="submit">Confirm rollback</button></form>
-    {% endif %}
-    {% endif %}
-  </article>{% endwith %}{% empty %}<p>No publication batches.</p>{% endfor %}
-</section>
-
-<details class="advanced"><summary>Full-week reconciliation and device qualification</summary><p>Full-week reconciliation replaces the selected week under existing device safeguards. Use selected changes above for normal publication.</p><form method="post" class="stacked-form">{% csrf_token %}{% include "originating_station_field.html" %}<input type="hidden" name="action" value="create_publication">{{ publication_form.as_p }}<button type="submit">Create selected changes</button></form><h2>Research gates</h2>{% for gate in research_gates %}<p><strong>{{ gate.key }}</strong>: {{ gate.status }}{% if gate.evidence %} – {{ gate.evidence }}{% endif %}</p>{% empty %}<p>No qualification evidence recorded. Controller delivery remains blocked.</p>{% endfor %}</details>
+            {% endfor %}
+          </details>
+        {% endif %}
+        {% if batch.status != 'cancelled' and not batch.activated_at %}
+          {% if not card.operation or card.operation.state == 'staged' or card.operation.state == 'failed' %}
+            <form method="post" class="action-bar">{% csrf_token %}{% include "originating_station_field.html" %}
+              <input type="hidden" name="batch" value="{{ batch.pk }}">
+              <button name="action" value="cancel_publication">Cancel this review</button>
+            </form>
+          {% endif %}
+        {% endif %}
+      </article>
+    {% endwith %}{% endfor %}
+  {% endif %}
+  <a href="{% url 'schedule' %}{% if selected_week %}?date={{ selected_week|date:'Y-m-d' }}{% endif %}">Back to schedule</a>
+</div>
 {% endblock %}

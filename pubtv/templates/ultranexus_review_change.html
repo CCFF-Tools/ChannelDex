@@ -1,0 +1,8 @@
+{% load schedule_display %}
+<p>{{ change.before.title }} · {{ change.before.filename }}{% if change.before.day != None %} · {{ change.before|device_time }}{% endif %}
+  <br>→ {{ change.after.title }} · {{ change.after.filename }}{% if change.after.day != None %} · {{ change.after|device_time }}{% endif %}
+</p>
+<details><summary>Compare device records</summary>
+  <p>Before · Resource {{ change.before.reference }}{% if change.before.day != None %} · day {{ change.before.day }} · {{ change.before.start }}–{{ change.before.end }}{% endif %} · <code>{{ change.before.sha256 }}</code></p>
+  <p>After · Resource {{ change.after.reference }}{% if change.after.day != None %} · day {{ change.after.day }} · {{ change.after.start }}–{{ change.after.end }}{% endif %} · <code>{{ change.after.sha256 }}</code></p>
+</details>
