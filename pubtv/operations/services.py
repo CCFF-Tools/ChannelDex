@@ -193,7 +193,7 @@ def occurrences_for_cycle(assignment):
 
 
 @transaction.atomic
-def materialize_assignment(assignment):
+def materialize_assignment(assignment, *, initial_asset=None):
     """Create all occurrences for an assignment, validating each before saving."""
     assignment.full_clean()
     for occurrence in occurrences_for_cycle(assignment):
@@ -209,6 +209,8 @@ def materialize_assignment(assignment):
             Q(starts_at=occurrence.starts_at) | Q(is_exception=True)
         ).filter(Q(status='planned') | Q(is_exception=True)).exists():
             continue
+        if initial_asset is not None:
+            occurrence.asset = initial_asset
         occurrence.full_clean()
         occurrence.save(skip_revision=True)
 

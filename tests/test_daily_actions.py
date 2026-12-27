@@ -19,6 +19,7 @@ from pubtv.operations.models import (
     Station,
     WeeklyEpisodeAssignment,
 )
+from pubtv.operations.services import schedule_alerts
 
 
 class DailyActionsTests(TestCase):
@@ -127,6 +128,23 @@ class DailyActionsTests(TestCase):
         work = build_daily_work(self.station, date(2026, 10, 14))
         runtime = [item for group in work["action_groups"] for item in group["items"] if item["key"].startswith("runtime:")]
         self.assertEqual([item["title"] for item in runtime], ["Record runtime for Civic Hour · Morning"])
+        url = runtime[0]["url"]
+        self.assertTrue(url.endswith("#id_runtime_seconds_0"))
+        edit = self.client.get(url)
+        self.assertContains(edit, 'id="id_runtime_seconds_0"')
+        self.assertContains(edit, 'href="/work/?date=2026-10-14"')
+        saved = self.client.post(url, {"episode": early.pk, "file_name": early_asset.file_name,
+                                       "kind": "source", "version": early_asset.version,
+                                       "runtime_seconds": "1900"})
+        self.assertRedirects(saved, "/work/?date=2026-10-14", fetch_redirect_response=False)
+        work = build_daily_work(self.station, date(2026, 10, 14))
+        self.assertFalse(any(item["key"].startswith("runtime:") for group in work["action_groups"] for item in group["items"]))
+        play = Occurrence.objects.get(asset=early_asset)
+        self.assertEqual(schedule_alerts([play]), [("over_slot", play, None)])
+        self.assertTrue(any(item["key"] == f"overrun:{play.pk}" for group in work["action_groups"] for item in group["items"]))
+        self.assertEqual(play.planned_duration_seconds, 1800)
+        play.episode.runtime_seconds = 1800
+        self.assertFalse(play.over_slot)
 
     @patch("pubtv.operations.action_items.schedule_ready_binding")
     def test_ready_target_does_not_hide_unready_destination(self, ready):

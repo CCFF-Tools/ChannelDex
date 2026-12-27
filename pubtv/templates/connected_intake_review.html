@@ -10,19 +10,28 @@
   </div>
   {% if error %}<p class="errorlist" role="alert">{{ error }}</p>{% endif %}
   {% if complete %}
+    {% for review in schedule_reviews %}{% if review.batch %}
+      <article class="review-step">
+        <h2>{{ review.batch.target.name }} · Week of {{ review.week }}</h2>
+        <p>{{ review.plays }} scheduled showing{{ review.plays|pluralize }} · {{ review.batch.get_status_display }}</p>
+        <a class="button-link primary" href="{% url 'schedule-publish' %}?batch={{ review.id }}">Open schedule review</a>
+      </article>
+    {% endif %}{% endfor %}
     {% for result in results %}
       <article class="list-card">
         {% if not result.created %}<strong>Existing media reused.</strong>{% endif %}
         {% for episode in result.episodes %}<a href="{% url 'episode-detail' episode.pk %}">Open episode · {{ episode.title }}</a>{% if not forloop.last %} · {% endif %}{% empty %}<a href="{% url 'library' %}?view=reusable">Open reusable media</a>{% endfor %}
-        {% if result.batch_id %}<p>Preparation queued. <a href="{% url 'media-queue' %}">Check preparation</a></p>{% else %}<p>No preparation started. You can prepare this media later from the Library.</p>{% endif %}
+        {% if result.batch_id %}<p><a href="{% url 'media-queue' %}?batch={{ result.batch_id }}#batch-{{ result.batch_id }}">Check preparation</a></p>
+        {% elif result.asset_id and targets %}<p>No preparation started. <a href="{% url 'connected-intake' %}?asset={{ result.asset_id }}">Prepare this file</a></p>
+        {% else %}<p>No preparation started. You can prepare this media later from the Library.</p>{% endif %}
         {% if result.republication_occurrence_ids %}<div><strong>Replacement follow-up:</strong> prepare this version first, then change each affected play and review it again.
           <ul>{% for occurrence_id in result.republication_occurrence_ids %}<li><a href="{% url 'occurrence-workbench' occurrence_id %}">Review affected planned play {{ occurrence_id }}</a></li>{% endfor %}</ul></div>{% endif %}
       </article>
     {% endfor %}
     <div class="action-bar">
-      {% if first_date %}<a class="button-link primary" href="{% url 'schedule' %}?date={{ first_date }}&amp;view=schedule">View scheduled showings</a>{% else %}<a class="button-link primary" href="{% url 'library' %}">Back to Library</a>{% endif %}
+      {% if first_date %}<a class="button-link{% if not schedule_reviews %} primary{% endif %}" href="{% url 'schedule' %}?date={{ first_date }}&amp;view=schedule">View scheduled showings</a>{% else %}<a class="button-link primary" href="{% url 'library' %}">Back to Library</a>{% endif %}
       <a class="button-link" href="{% url 'connected-intake' %}">Add more media</a>
-      {% if first_date %}<a href="{{ publish_url }}?date={{ first_date }}">Review pending changes</a>{% endif %}
+      <a href="{% url 'work' %}">Back to Work</a>
     </div>
   {% else %}
     {% if reviewing %}
@@ -32,6 +41,11 @@
             <h2>{% if row.kind == 'episode' %}{{ row.show_name }} · {{ row.metadata.episode_title }}{% else %}{{ row.metadata.asset_name }}{% endif %}</h2>
             <p>{% if row.duplicate_action == 'reuse' %}Reuse the existing record{% elif row.duplicate_action == 'new_version' %}Save a corrected version and keep the earlier record{% elif row.metadata.episode_id %}Add a file to this episode{% elif row.kind == 'episode' %}Create an episode{% else %}Add reusable media{% endif %}{% if row.file.name %} · {{ row.file.name }}{% endif %}</p>
             {% if row.destination and row.file.path %}<p>{% if row.encoding_mode == 'needs_encoding' %}Encode, check and transfer{% else %}Check and transfer{% endif %} to <strong>{{ row.destination }}</strong> after confirmation.</p>{% else %}<p>No preparation or transfer will start.</p>{% endif %}
+            {% if row.cycle %}
+              <h3>Scheduled showings{% if link_media %} using {{ row.file.name }}{% endif %}</h3>
+              <ul>{% for play in row.cycle.occurrences %}<li>{{ play.date }} at {{ play.time }} Eastern · {{ play.role }}</li>{% endfor %}</ul>
+              {% if link_media and row.destination %}<p>These showings will be ready to review together for {{ row.destination }}. Sending the schedule requires your approval.</p>{% endif %}
+            {% elif first_date %}<p>No new showings for this file.</p>{% endif %}
             {% if row.future_plays %}
               <strong>Future plays affected by a corrected version</strong>
               <p>Planned plays keep their current media until you change them.</p>
@@ -41,15 +55,11 @@
         {% endfor %}
         {% for group in review_groups %}
           {% if group.proposal_error %}<p class="errorlist">{{ group.proposal_error }}</p>{% endif %}
-          {% for cycle in group.selected_proposal.cycles %}
-            <h3>Scheduled showings · {{ cycle.title }}</h3>
-            <ul>{% for play in cycle.occurrences %}<li>{{ play.date }} at {{ play.time }} · {{ play.role }}</li>{% endfor %}</ul>
-          {% endfor %}
         {% endfor %}
         {% if not first_date %}<p>No showings will be added.</p>{% endif %}
         <form method="post" data-confirm-media>{% csrf_token %}{% include "originating_station_field.html" %}
           <input type="hidden" name="revision" value="{{ draft.revision }}">
-          <button class="primary" name="action" value="confirm" type="submit">Save{% if first_date %} and schedule{% else %} media{% endif %}{% if has_target %} and start preparation{% endif %}</button>
+          <button class="primary" name="action" value="confirm" type="submit">{% if first_date and has_target %}Save, schedule and start preparation{% elif first_date %}Save and schedule{% elif has_target %}Save media and start preparation{% else %}Save media{% endif %}</button>
         </form>
       </section>
       <details data-edit-media><summary>Edit choices</summary>
@@ -92,27 +102,25 @@
                     </label>
                     <label>Episode
                       <select name="episode_id_{{ forloop.counter }}" data-episode-select>
-                        <option value="">Choose new or existing</option>
                         <option value="new"{% if row.metadata.episode_id == 'new' or row.metadata.episode_id == None %} selected{% endif %}>Create a new episode</option>
                         {% for episode in episodes %}<option value="{{ episode.pk }}" data-show="{{ episode.show_id }}"{% if row.metadata.episode_id|stringformat:'s' == episode.pk|stringformat:'s' %} selected{% endif %}>{{ episode.show.title }} · {{ episode.title }}</option>{% endfor %}
                       </select>
                     </label>
                   </div>
+                  {% if row.show_suggested %}<p class="helptext" data-show-hint>Show suggested from the filename. Check the show and episode before saving.</p>{% endif %}
                   <div class="media-fields" data-new-episode>
                     <label>Episode title <input name="episode_title_{{ forloop.counter }}" maxlength="160" value="{{ row.metadata.episode_title|default_if_none:'' }}"></label>
                     <label>Episode number (optional) <input name="episode_number_{{ forloop.counter }}" inputmode="numeric" value="{{ row.metadata.episode_number|default_if_none:'' }}"></label>
                   </div>
                 {% endif %}
                 <div class="schedule-choice">
-                  <label class="media-option"><input type="checkbox" name="plan_{{ forloop.counter }}" data-plan-toggle{% if row.dates.plan %} checked{% endif %}> Schedule the premiere and repeats</label>
-                  <p class="helptext">Leave unchecked to save without scheduling. If selected, the episode fills the show’s repeat slots until the next premiere.</p>
-                  <label data-premiere-choice>First showing
-                    <select name="premiere_date_{{ forloop.counter }}" data-premiere-select>
-                      <option value="">{% if row.premiere_candidates %}Choose an available premiere{% else %}No premiere dates configured{% endif %}</option>
-                      {% for candidate in row.premiere_candidates %}<option value="{{ candidate.date }}"{% if not candidate.occupied %}{% if candidate.date == row.dates.premiere_date or not row.dates.premiere_date and candidate.date == row.suggested_premiere_date %} selected{% endif %}{% else %} disabled{% endif %}>{{ candidate.label }} · {{ candidate.reason }}{% if candidate.recommended %} (recommended){% endif %}</option>{% endfor %}
+                  <label>First showing
+                    <select name="schedule_{{ forloop.counter }}" data-premiere-select>
+                      <option value="">Schedule later</option>
+                      {% for candidate in row.premiere_candidates %}<option value="{{ candidate.date }}"{% if not candidate.occupied %}{% if row.dates.plan and candidate.date == row.dates.premiere_date %} selected{% endif %}{% else %} disabled{% endif %}>{{ candidate.label }} · {{ candidate.reason }}{% if candidate.recommended %} (recommended){% endif %}</option>{% empty %}{% if row.metadata.show_id %}<option disabled>No premiere dates configured</option>{% endif %}{% endfor %}
                     </select>
                   </label>
-                  <p class="helptext" data-premiere-help role="status"></p>
+                  <p class="helptext" data-premiere-help role="status">Choosing a date also fills the show’s repeat slots until the next premiere. Times are Eastern.</p>
                   <a data-add-slot href="{% url 'slot-create' %}" hidden>Set up a premiere time</a>
                 </div>
               </div>
@@ -123,7 +131,7 @@
                 <div class="media-fields">
                   <label>Prepare for
                     <select name="target_id_{{ forloop.counter }}" data-target>
-                      <option value="">Save only · prepare later</option>
+                      <option value="">Prepare later</option>
                       {% for target in targets %}<option value="{{ target.pk }}"{% if row.metadata.target_id|stringformat:'s' == target.pk|stringformat:'s' %} selected{% endif %}>{{ target.name }}</option>{% endfor %}
                     </select>
                   </label>

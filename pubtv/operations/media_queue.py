@@ -50,9 +50,11 @@ def effective_preparation_state(item):
     return effective_preparation_status(item)[0]
 
 
-def accepted_media_batches(station=None, scope=""):
+def accepted_media_batches(station=None, scope="", *, focus=None):
     """Return accepted batches, retaining cancelled ones until explicitly hidden."""
     batches = PreparationBatch.objects.filter(removed_from_list=False, **({"target__station": station} if station is not None else {})).exclude(status__in=("draft", "in_progress"))
+    if focus and focus.isascii() and focus.isdecimal() and len(focus) <= 18:
+        batches = batches.filter(pk=focus)
     if scope in {"attention", "active"}:
         wanted = {"failed", "blocked"} if scope == "attention" else {"queued", "encoding", "validating", "transferring", "verifying"}
         candidate_items = PreparationBatchItem.objects.filter(batch__in=batches).select_related("batch", "asset", "batch__target")
@@ -427,8 +429,18 @@ def media_queue_summary(request):
     station = resolve_active_station(request)
     result = queue_summary(station)
     result["station_id"] = station.pk if station else None
+    focused = request.GET.get("review", "")
+    if focused.isascii() and focused.isdecimal() and len(focused) <= 18:
+        batch = SchedulePublicationBatch.objects.filter(pk=focused, target__station=station).first()
+        if batch:
+            result["review_busy"] = batch.jobs.filter(
+                kind__in=("prepare_publication", "generate_nmg", "generate_bin"),
+                status__in=("queued", "running")).exists()
+            readiness = publication_readiness(batch)
+            result["review_ready"] = readiness["ready"]
+            result["review_waiting_key"] = readiness["waiting_key"]
     result["publications"] = [{"id": batch.pk, **{
-        key: value for key, value in publication_readiness(batch).items() if key != "waiting"
+        key: value for key, value in publication_readiness(batch).items() if key in ("label", "ready")
     }} for batch in SchedulePublicationBatch.objects.filter(target__station=station).select_related("target").order_by("-pk")[:100]]
     response = JsonResponse(result)
     response["Cache-Control"] = "no-store"
@@ -695,7 +707,7 @@ def _store_intake_premiere_proposals(review):
 
 
 @transaction.atomic
-def confirm_intake_review(review, *, first_premiere_date=None, actor="owner"):
+def confirm_intake_review(review, *, first_premiere_date=None, actor="owner", link_scheduled_media=False):
     """Materialize one reviewed intake exactly once, preserving Approval 1."""
     # Reserve with the first SQL statement. SQLite has no row locks; a read
     # before this CAS can otherwise race into a read-to-write lock upgrade.
@@ -733,7 +745,7 @@ def confirm_intake_review(review, *, first_premiere_date=None, actor="owner"):
     batch = PreparationBatch.objects.create(target=review.target, show=review.show,
         submission_token=review.token, label=f"{review.show.title} media queue", created_by=actor)
     AuditEvent.objects.create(actor=actor, action="create", entity="PreparationBatch", entity_id=batch.pk, summary="Reviewed media intake batch created")
-    episodes = []
+    scheduled_media = []
     for row in sorted(rows, key=lambda value: (value.get("position", 0), value.get("name", ""))):
         path = Path(row["path"])
         try:
@@ -761,7 +773,6 @@ def confirm_intake_review(review, *, first_premiere_date=None, actor="owner"):
                 episode.runtime_provenance = "manual"
             episode.save(update_fields=["episode_number", "runtime_seconds", "runtime_provenance"])
             AuditEvent.objects.create(actor=actor, action="update", entity="Episode", entity_id=episode.pk, summary="Manual episode number/runtime recorded during media intake")
-        episodes.append(episode)
         encode = bool(row.get("encode_before_transfer"))
         asset = None
         reusable_asset_id = row.get("asset_id") or (review.asset_id if len(rows) == 1 else None)
@@ -783,6 +794,7 @@ def confirm_intake_review(review, *, first_premiere_date=None, actor="owner"):
                 runtime_seconds=int(row["runtime_seconds"]) if str(row.get("runtime_seconds", "")).isdigit() else None,
                 runtime_provenance="manual" if str(row.get("runtime_seconds", "")).isdigit() else "")
             AuditEvent.objects.create(actor=actor, action="create", entity="MediaAsset", entity_id=asset.pk, summary="Reviewed local file reference added to library")
+        scheduled_media.append((episode, asset))
         PreparationBatchItem.objects.create(batch=batch, asset=asset, selected_input_path=str(path),
             reviewed_file_size=row["size"], reviewed_mtime_ns=row["mtime_ns"],
             encode_before_transfer=encode, position=row.get("position", 0))
@@ -793,7 +805,7 @@ def confirm_intake_review(review, *, first_premiere_date=None, actor="owner"):
     if review.action == "prepare_and_plan":
         from .services import audit, materialize_assignment
         from .models import WeeklyEpisodeAssignment
-        for episode, cycle in zip(episodes, proposal["cycles"]):
+        for (episode, asset), cycle in zip(scheduled_media, proposal["cycles"], strict=True):
             premiere_date = date.fromisoformat(cycle["premiere_date"])
             assignment = WeeklyEpisodeAssignment(
                 show=review.show, week_start=date.fromisoformat(cycle["week_start"]),
@@ -801,7 +813,7 @@ def confirm_intake_review(review, *, first_premiere_date=None, actor="owner"):
             )
             assignment.full_clean()
             assignment.save()
-            materialize_assignment(assignment)
+            materialize_assignment(assignment, initial_asset=asset if link_scheduled_media else None)
             audit("create", "WeeklyEpisodeAssignment", assignment, f"Reviewed intake premiere planned: {episode.title} on {premiere_date}", actor)
             assignment_ids.append(assignment.pk)
     review.payload = {**review.payload, "assignment_ids": assignment_ids,
@@ -973,7 +985,7 @@ def media_queue(request):
             "episodes": list(Episode.objects.filter(show__station=station).order_by("show_id", "title").values("id", "show_id", "title")),
             "submission_token": request.POST.get("submission_token") or uuid.uuid4(), "connected": connected, "setup_context": setup_context}, status=400)
     scope = request.GET.get("scope", "")
-    batches = accepted_media_batches(station, scope=scope)
+    batches = accepted_media_batches(station, scope=scope, focus=request.GET.get("batch"))
     episodes = list(Episode.objects.filter(show__station=station).order_by("show_id", "title").values("id", "show_id", "title"))
     response = render(request, "media_queue.html", {"batches": batches, "queue": queue_summary(station), "targets": eligible_destination_devices(station), "shows": Show.objects.filter(station=station), "episodes": episodes, "submission_token": uuid.uuid4(), "connected": connected, "scope": scope, "setup_context": setup_context})
     if connected["accepted"]:

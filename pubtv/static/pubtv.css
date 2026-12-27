@@ -85,3 +85,15 @@ label{font-family:'IBM Plex Sans',system-ui,sans-serif}
 .media-filter-grid :is(input,select,button){height:2.75rem}
 .calendar-filter:has(#week-view){align-items:center}
 @media(max-width:42rem){.media-fields{grid-template-columns:minmax(0,1fr)}}
+.work-heading,.daily-work .action-item{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:.75rem 1.25rem;align-items:center;overflow-wrap:anywhere}
+.work-heading .action-bar,.daily-work .action-item h3{margin:0}
+.daily-work .action-item p{margin:.2rem 0 0}
+.daily-work .item-actions,.week-reviews{display:grid;gap:.5rem;justify-items:start}
+.daily-work .item-actions{justify-items:end}
+.week-reviews{padding:.75rem 1rem;background:var(--soft-blue);border-radius:.4rem;margin:1rem 0}
+.visually-hidden{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+.media-editor :is(input:not([type=checkbox],[type=radio]),select,textarea){width:100%;box-sizing:border-box}
+.media-editor .schedule-choice{padding-block:.85rem .25rem}
+.media-editor .schedule-choice label{margin-bottom:.35rem}
+.media-editor .advanced{margin-block:1rem}
+@media(max-width:44rem){.work-heading,.daily-work .action-item{grid-template-columns:minmax(0,1fr)}.daily-work .item-actions{justify-items:start}}

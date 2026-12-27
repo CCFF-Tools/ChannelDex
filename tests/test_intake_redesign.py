@@ -20,12 +20,16 @@ from pubtv.operations.models import (
     Device,
     Episode,
     MediaAsset,
+    MediaBinding,
+    MediaInspection,
     MediaIntakeDraft,
     MediaIntakeReview,
     Occurrence,
     PreparationBatch,
     PreparationJob,
+    PublicationJob,
     RecurrenceSlot,
+    SchedulePublicationBatch,
     Show,
     Station,
     UltraNexusTargetSettings,
@@ -214,6 +218,194 @@ class ConnectedIntakeRequestTests(DjangoTestCase):
         self.assertFalse(PreparationBatch.objects.exists())
         draft.refresh_from_db()
         self.assertTrue(draft.payload["results"][0]["preparation_blocked"])
+        self.assertEqual(Occurrence.objects.get().asset, MediaAsset.objects.get())
+        self.assertFalse(SchedulePublicationBatch.objects.exists())
+
+    def _next_monday(self):
+        today = timezone.localdate()
+        return today + timedelta(days=7 - today.weekday())
+
+    def _review_scheduled_file(self):
+        target = Device.objects.create(station=self.station, name="Studio")
+        UltraNexusTargetSettings.objects.create(target=target, is_current=True, host="studio.test")
+        self.slot.weekday = 2
+        self.slot.save()
+        RecurrenceSlot.objects.create(station=self.station, show=self.show, weekday=0,
+                                     start_time=time(7), duration_seconds=1800)
+        draft = self.inspect()
+        first = self._next_monday() + timedelta(days=2)
+        page = self.client.get(f"/intake/{draft.token}/")
+        self.assertContains(page, "Show suggested from the filename")
+        self.assertContains(page, 'value="new" selected')
+        self.assertContains(page, 'value="Episode 1"')
+        self.assertContains(page, 'name="schedule_1"')
+        self.assertNotContains(page, "data-plan-toggle")
+        self.assertEqual(self.resolve(draft, schedule_1=str(first), target_id_1=target.pk).status_code, 302)
+        draft.refresh_from_db()
+        review = self.client.get(f"/intake/{draft.token}/")
+        self.assertContains(review, "Scheduled showings using Morning_Episode_1.mp4")
+        self.assertContains(review, "Save, schedule and start preparation")
+        self.assertContains(review, str(first + timedelta(days=5)))
+        self.assertFalse(SchedulePublicationBatch.objects.exists())
+        return draft, first, target
+
+    def test_save_opens_exact_schedule_review_and_work_resumes_it_after_preparation(self):
+        draft, first, target = self._review_scheduled_file()
+        response = self.confirm(draft)
+        batch = SchedulePublicationBatch.objects.get()
+        resume = f"/schedule/publish/?batch={batch.pk}"
+        self.assertRedirects(response, resume, fetch_redirect_response=False)
+        self.assertRedirects(self.confirm(draft), resume, fetch_redirect_response=False)
+        self.assertEqual(SchedulePublicationBatch.objects.count(), 1)
+        self.assertEqual(PreparationJob.objects.count(), 1)
+        self.assertEqual(batch.approval_2_status, "pending")
+        self.assertFalse(PublicationJob.objects.exists())
+        self.assertFalse(batch.delivery_operations.exists())
+        asset = MediaAsset.objects.get()
+        self.assertEqual(list(Occurrence.objects.order_by("starts_at").values_list("schedule_role", "asset_id")),
+                         [("premiere", asset.pk), ("replay", asset.pk)])
+        self.assertEqual(batch.occurrence_selections.count(), 2)
+        item = PreparationBatch.objects.get().items.get()
+        self.assertEqual(batch.cycle_selections.get().preparation_item, item)
+        focused = self.client.get(resume)
+        self.assertContains(focused, "Preparation is in progress")
+        self.assertContains(focused, 'data-waiting-for="video"')
+        self.assertNotContains(focused, "Choose changes to review")
+        self.assertNotContains(focused, "Approve reviewed changes")
+        pending = self.client.get(f"/media/status/?review={batch.pk}").json()
+        self.assertFalse(pending["review_ready"])
+        self.assertContains(focused, f'data-waiting-key="{pending["review_waiting_key"]}"')
+        week = self.client.get("/schedule/", {"date": first + timedelta(days=5), "view": "schedule"})
+        self.assertContains(week, resume)
+        work = self.client.get("/work/")
+        self.assertContains(work, "Preparing Morning_Episode_1.mp4")
+        self.assertContains(work, resume, count=1)
+        self.assertNotContains(work, "Review delivery for Morning")
+        self.assertNotContains(work, "Add media for Morning")
+        item.execution_status = "failed"
+        item.blocker = "Source moved"
+        item.save()
+        failed = self.client.get(f"/media/status/?review={batch.pk}").json()
+        self.assertNotEqual(failed["review_waiting_key"], pending["review_waiting_key"])
+        self.assertContains(self.client.get(resume), "Check preparation")
+        work = self.client.get("/work/")
+        self.assertContains(work, "Source moved")
+        self.assertContains(work, f'/media/preparation/?batch={item.batch_id}#item-{item.pk}')
+        self.assertNotContains(work, "Review delivery for Morning")
+        inspection = MediaInspection.objects.create(asset=asset, target=target, file_size=5,
+            local_path="test.mpg", media_hash="a" * 64, status="passed")
+        MediaBinding.objects.create(asset=asset, target=target, binding_type="encoded",
+            verification_basis="locally_verified", local_inspection=inspection, external_reference="test.mpg")
+        item.execution_status = "ready"
+        item.save()
+        self.assertTrue(self.client.get(f"/media/status/?review={batch.pk}").json()["review_ready"])
+        work = self.client.get("/work/")
+        self.assertContains(work, "Schedule review · Studio", count=1)
+        self.assertContains(work, resume, count=1)
+        self.assertNotContains(work, "Review preparation for")
+        play = Occurrence.objects.order_by("starts_at").last()
+        self.assertContains(self.client.get(f"/occurrences/{play.pk}/"), resume)
+        play.label = "Revised"
+        play.save()
+        self.assertNotContains(self.client.get("/work/"), resume)
+        self.assertNotContains(self.client.get("/schedule/", {"date": first}), resume)
+
+    def test_changed_destination_requires_new_review_without_partial_writes(self):
+        draft, _first, target = self._review_scheduled_file()
+        target.ultranexus_settings.update(host="different.test")
+        self.assertContains(self.confirm(draft), "playback destination changed", status_code=400)
+        self.assertFalse(Occurrence.objects.exists())
+        self.assertFalse(PreparationJob.objects.exists())
+        self.assertFalse(SchedulePublicationBatch.objects.exists())
+
+    def test_cancelled_or_removed_preparation_offers_same_video_instead_of_dead_job(self):
+        draft, _first, target = self._review_scheduled_file()
+        url = self.confirm(draft).url
+        prep = PreparationBatch.objects.get()
+        item = prep.items.get()
+        for hidden in (False, True):
+            prep.status = "cancelled"
+            prep.removed_from_list = hidden
+            prep.save()
+            response = self.client.get(url)
+            self.assertContains(response, f'/intake/?asset={item.asset_id}&amp;target={target.pk}')
+            self.assertNotContains(response, "View media job")
+            self.assertEqual(Occurrence.objects.filter(asset=item.asset).count(), 2)
+            self.assertEqual(SchedulePublicationBatch.objects.get().approval_2_status, "pending")
+
+    def test_repeated_video_has_one_preparation_action_with_earliest_deadline(self):
+        draft, first, _target = self._review_scheduled_file()
+        url = self.confirm(draft).url
+        prep = PreparationBatch.objects.get()
+        prep.status = "cancelled"
+        prep.save()
+        prep.items.update(approval_1_status="stale", execution_status="failed", blocker="Old failure")
+        premiere = Occurrence.objects.order_by("starts_at").first()
+        Occurrence.objects.create(station=self.station, show=self.show, episode=premiere.episode,
+            asset=premiere.asset, item_type="episode", starts_at=premiere.starts_at - timedelta(days=1),
+            planned_duration_seconds=1800)
+        work = self.client.get("/work/")
+        self.assertContains(work, "Prepare media for Morning", count=1)
+        self.assertContains(work, url, count=1)
+        card, = [item for item in work.context["action_items"] if item["key"].startswith("preparation:")]
+        self.assertEqual(card["url"], f"/intake/?asset={premiere.asset_id}&target={prep.target_id}")
+        self.assertNotContains(work, "Old failure")
+        self.assertTrue(card["needed_at"].startswith(str(first - timedelta(days=1))))
+
+    def test_mixed_intake_rechecks_reusable_destination_before_any_writes(self):
+        video = Device.objects.create(station=self.station, name="Episodes")
+        station_ids = Device.objects.create(station=self.station, name="IDs")
+        for target in (video, station_ids):
+            UltraNexusTargetSettings.objects.create(target=target, is_current=True, host="studio.test")
+        draft = self.inspect(f"{self.source()}\n{self.source('id.mp4')}")
+        response = self.resolve(draft, target_id_1=video.pk, kind_2="reusable", target_id_2=station_ids.pk,
+                                asset_name_2="Station ID", encoding_mode_2="already_encoded")
+        self.assertEqual(response.status_code, 302)
+        draft.refresh_from_db()
+        station_ids.ultranexus_settings.update(host="other.test")
+        self.assertContains(self.confirm(draft), "playback destination changed", status_code=400)
+        self.assertFalse(MediaAsset.objects.exists())
+        self.assertFalse(PreparationJob.objects.exists())
+
+    def test_reusable_only_intake_rejects_changed_device(self):
+        target = Device.objects.create(station=self.station, name="IDs")
+        settings = UltraNexusTargetSettings.objects.create(target=target, is_current=True, host="studio.test")
+        draft = self.inspect(self.source("id.mp4"))
+        self.assertEqual(self.resolve(draft, kind_1="reusable", target_id_1=target.pk,
+                                      asset_name_1="Station ID").status_code, 302)
+        draft.refresh_from_db()
+        settings.is_current = False
+        settings.save()
+        self.assertContains(self.confirm(draft), "playback destination changed", status_code=400)
+        self.assertFalse(MediaAsset.objects.exists())
+        self.assertFalse(PreparationJob.objects.exists())
+
+    def test_bulk_intake_separates_successive_weeks_and_ignores_unscheduled_files(self):
+        target = Device.objects.create(station=self.station, name="Studio")
+        UltraNexusTargetSettings.objects.create(target=target, is_current=True, host="studio.test")
+        files = [self.source(f"Morning_Episode_{n}.mp4") for n in (1, 2, 3)]
+        draft = self.inspect("\n".join(map(str, files)))
+        first = self._next_monday()
+        data = {}
+        for i, day in enumerate([first, None, first + timedelta(days=7)], 1):
+            for key, value in {"show_id": self.show.pk, "episode_id": "new", "episode_title": f"Part {i}",
+                               "target_id": target.pk, "schedule": day or ""}.items():
+                data[f"{key}_{i}"] = value
+        self.assertEqual(self.resolve(draft, **data).status_code, 302)
+        draft.refresh_from_db()
+        result = self.confirm(draft)
+        self.assertEqual(result.status_code, 302)
+        self.assertContains(self.client.get(result.url), "Open schedule review", count=2)
+        self.assertEqual(SchedulePublicationBatch.objects.count(), 2)
+        self.assertEqual(len(draft.payload["review_groups"]), 2)
+        self.assertEqual(MediaAsset.objects.count(), 3)
+        self.assertEqual(list(Occurrence.objects.order_by("starts_at").values_list(
+            "episode__title", "asset__file_name")), [("Part 1", files[0].name), ("Part 3", files[2].name)])
+
+    def test_ambiguous_filename_never_assigns_a_show(self):
+        Show.objects.create(station=self.station, title="Morning Report", code="report")
+        row = self.inspect(self.source("Morning_Report_Episode_3.mp4")).payload["rows"][0]
+        self.assertIsNone(row["metadata"]["show_id"])
 
     def test_configured_target_stages_review_then_queues_real_job(self):
         target = Device.objects.create(station=self.station, name="Controller")

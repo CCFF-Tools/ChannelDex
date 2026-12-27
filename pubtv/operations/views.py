@@ -15,6 +15,7 @@ import plistlib
 import json
 from ftplib import FTP
 from django.core.exceptions import ValidationError
+from django.core import signing
 from django import forms as django_forms
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
@@ -271,8 +272,10 @@ def dashboard(request):
 
 
 def occurrence_workbench(request, pk):
+    from .publication_workspace import pending_reviews
     station = resolve_active_station(request)
     occurrence = get_object_or_404(Occurrence.objects.select_related("station", "show", "episode", "asset", "weekly_assignment", "recurrence_slot", "preparation"), pk=pk, station=station)
+    occurrence.reviews = pending_reviews(station, [occurrence]).get(pk, {}).values()
     preparation = getattr(occurrence, "preparation", None)
     asset_preparation = getattr(occurrence.asset, "preparation_record", None) if occurrence.asset_id else None
     transfers = list(occurrence.asset.target_transfers.select_related("device").order_by("device__name", "pk")) if occurrence.asset_id else []
@@ -604,6 +607,7 @@ def _automation_context(request, *, form_p=None, form_s=None):
     station = resolve_active_station(request)
     from .automation import (
         SCHEDULE_RESEARCH_GATES,
+        comparison_key,
         publication_cycle_provenance_blockers,
         restricted_target_blockers,
         settings_record_snapshot,
@@ -674,7 +678,9 @@ def _automation_context(request, *, form_p=None, form_s=None):
         if not card["readiness"]["ready"]:
             if state == "staged":
                 return "troubleshoot", "Media preparation changed after staging. Check the delivery details."
-            return "blocked", "Finish preparing the listed media before continuing."
+            if card["readiness"]["running"]:
+                return "blocked", "Preparation is in progress. This review will update when the videos are ready."
+            return "blocked", "Check the videos that need attention before continuing."
         if publication_cycle_provenance_blockers(batch):
             if state == "staged":
                 return "troubleshoot", "The cycle or device settings changed after staging. Check the delivery details."
@@ -701,7 +707,7 @@ def _automation_context(request, *, form_p=None, form_s=None):
             return unavailable("Finish the playback device connection settings before continuing.")
         if any(job.kind in {"prepare_publication", "generate_nmg", "generate_bin"}
                and job.status in {"queued", "running"} for job in batch.jobs.all()):
-            return "refresh", "File preparation is in progress. Refresh this review to check its status."
+            return "refresh", "Preparing the schedule comparison. This page will update when it finishes."
 
         nmg_artifact = card["nmg_artifact"]
         bin_artifact = card["bin_artifact"]
@@ -724,6 +730,14 @@ def _automation_context(request, *, form_p=None, form_s=None):
                     return unavailable("Restore the verified device schedule file before editing or removing existing plays.")
             if nmg_blocked:
                 return "nmg", "The saved schedule file has changed or is unavailable. Generate it again."
+            key = comparison_key(batch)
+            if key:
+                card["comparison_token"] = signing.dumps([batch.pk, key, batch.jobs.count()], salt="schedule.compare")
+                failed = any(job.status == "failed" and job.result.get("comparison_key") == key
+                             for job in batch.jobs.all())
+                if failed:
+                    return "compare", "The comparison could not start. Check the schedule and device settings, then retry."
+                return "compare", "Check these showings against the current schedule on the playback device."
             return "nmg", "Generate the reviewed schedule file."
 
         snapshot = batch.controller_snapshot
@@ -745,6 +759,8 @@ def _automation_context(request, *, form_p=None, form_s=None):
         if not valid_snapshot:
             if state == "staged":
                 return "troubleshoot", "The device comparison changed after staging. Check the delivery details."
+            if any(job.status == "failed" and job.result.get("failed_step") == "comparison" for job in batch.jobs.all()):
+                return "pull", "The device schedule could not be read. Check the connection and try again."
             return "pull", "Compare with the current device schedule." if not snapshot else "The saved device comparison is out of date or unavailable. Compare again."
 
         if bin_artifact and not file_blockers:
@@ -769,7 +785,8 @@ def _automation_context(request, *, form_p=None, form_s=None):
             if (current_settings.settings.get("bin_resource_template_reference") is None
                     or current_settings.settings.get("bin_schedule_template_slot") is None):
                 return unavailable("Set up the qualified delivery file template before continuing.")
-            latest_bin_job = max((job for job in batch.jobs.all() if job.kind == "generate_bin"),
+            latest_bin_job = max((job for job in batch.jobs.all() if job.kind == "generate_bin"
+                                  or job.result.get("failed_step") == "delivery_file"),
                                  key=lambda job: job.pk, default=None)
             if latest_bin_job and latest_bin_job.status == "failed":
                 return "bin", "Delivery file generation failed. Try generating it again."
@@ -836,6 +853,8 @@ def _automation_context(request, *, form_p=None, form_s=None):
         }
         if focused_batch and not getattr(focused_batch, "guided_delivery", None):
             card["next_action_code"], card["next_action"] = focused_progress(batch, card)
+            if selections:
+                card["first_date"] = _station_local_date(selections[0].occurrence.starts_at, station)
             if (operation and operation.remote_backup_path and operation.rollback_path and operation.rollback_hash
                     and not ScheduleDeliveryOperation.objects.filter(target=batch.target, pk__gt=operation.pk).exists()
                     and operation.state in {"schedule_transferred", "activation_requested", "activation_acknowledged",
@@ -892,7 +911,7 @@ def automation_dashboard(request):
     if request.method == "POST":
         action = request.POST.get("action", "")
         transitions = {
-            "approve_publication", "review_publication", "cancel_publication", "generate_nmg", "generate_bin",
+            "approve_publication", "review_publication", "cancel_publication", "generate_nmg", "generate_bin", "compare_schedule",
             "stage_publication", "activate_publication", "observe_publication", "rollback_publication",
         }
         if action in transitions:
@@ -906,6 +925,11 @@ def automation_dashboard(request):
             guided = getattr(batch, "guided_delivery", None)
             if guided:
                 return redirect(f"/schedule/publish/?guided={guided.pk}")
+            if action != "cancel_publication" and batch.jobs.filter(
+                    kind="prepare_publication", status__in=("queued", "running"),
+                    result__has_key="comparison_key").exists():
+                messages.info(request, "The schedule comparison is in progress.")
+                return review_redirect(batch)
             if action in {"activate_publication", "observe_publication", "rollback_publication"}:
                 operation = batch.delivery_operations.order_by("-pk").first()
                 if (not operation or request.POST.get("operation_id") != str(operation.pk)
@@ -1002,6 +1026,8 @@ def automation_dashboard(request):
                     batch = SchedulePublicationBatch.objects.select_for_update().get(pk=selection_ref.publication_batch_id, target__station=station)
                     if batch.status == "cancelled":
                         raise ValueError("Cancelled publications cannot be edited")
+                    if batch.jobs.filter(kind="prepare_publication", status__in=("queued", "running")).exists():
+                        raise ValueError("Wait for the schedule comparison to finish before editing.")
                     if batch.activated_at or batch.delivery_operations.filter(state__in=ScheduleDeliveryOperation.ACTIVE).exists():
                         raise ValueError("Publication changes are locked after delivery staging")
                     selection = OccurrenceRevisionSelection.objects.select_for_update().get(pk=selection_ref.pk)
@@ -1083,6 +1109,27 @@ def automation_dashboard(request):
                 messages.error(request, "Approval could not be recorded. Check the current review and its next step.")
             else:
                 messages.success(request, "Schedule changes approved.")
+            return review_redirect(batch)
+        if action == "compare_schedule":
+            from .automation import comparison_key
+
+            try:
+                token = signing.loads(request.POST.get("comparison_token", ""), salt="schedule.compare", max_age=3600)
+            except signing.BadSignature:
+                token = None
+            with transaction.atomic():
+                Device.objects.select_for_update().get(pk=batch.target_id)
+                current = SchedulePublicationBatch.objects.select_for_update().get(pk=batch.pk, target__station=station)
+                key = comparison_key(current)
+                attempt = current.jobs.count()
+                if not key or token != [batch.pk, key, attempt]:
+                    messages.error(request, "The schedule or device changed. Check the current review before comparing.")
+                elif not current.jobs.filter(status__in=("queued", "running")).exists():
+                    PublicationJob.objects.get_or_create(
+                        idempotency_key=f"compare-{batch.pk}-{key}-{attempt}",
+                        defaults={"publication_batch": current, "kind": "prepare_publication",
+                                  "result": {"comparison_key": key}},
+                    )
             return review_redirect(batch)
         if action == "review_publication":
             if batch.delivery_operations.filter(state__in=ScheduleDeliveryOperation.ACTIVE).exists():
@@ -1719,6 +1766,8 @@ def _crud(request, model, form_class, title, pk=None, initial=None, extra_contex
         messages.success(request, f"{title} saved.")
         if isinstance(obj, Show): return redirect("show-detail", show_id=obj.pk)
         if isinstance(obj, MediaAsset):
+            if extra_context and extra_context.get("work_url"):
+                return redirect(extra_context["work_url"])
             return redirect("episode-detail", pk=obj.episode_id) if obj.episode_id else redirect("media-library")
         if isinstance(obj, Delivery) and obj.episodes.count() == 1: return redirect("episode-detail", pk=obj.episodes.first().pk)
         next_url = request.GET.get("next", "")
@@ -2004,8 +2053,14 @@ def asset_edit(request, pk):
     asset = get_object_or_404(MediaAsset.objects.filter(
         Q(station=station) | Q(station__isnull=True, episode__show__station=station)
     ), pk=pk)
-    return _crud(request, MediaAsset, AssetForm, "Edit media file", pk=asset.pk,
-                 extra_context={"cancel_url": f"/episodes/{asset.episode_id}/" if asset.episode_id else "/media/library/"})
+    context = {"cancel_url": f"/episodes/{asset.episode_id}/" if asset.episode_id else "/media/library/"}
+    if request.GET.get("return") == "work":
+        try:
+            selected = date.fromisoformat(request.GET.get("date", ""))
+        except ValueError:
+            selected = timezone.localdate()
+        context["work_url"] = context["cancel_url"] = f"/work/?date={selected.isoformat()}"
+    return _crud(request, MediaAsset, AssetForm, "Edit media file", pk=asset.pk, extra_context=context)
 def delivery_create(request):
     station = resolve_active_station(request)
     episode = get_object_or_404(Episode, pk=request.GET.get("episode"), show__station=station) if request.GET.get("episode") and station else None
@@ -2435,6 +2490,8 @@ def day_view(request):
     return render(request, "calendar_day.html", {"title": "Day plan", "occurrences": occurrences, "timeline": timeline, "selected_date": selected, "previous_date": selected - timedelta(days=1), "next_date": selected + timedelta(days=1), "capacity": capacity, "capacity_filter": request.GET.get("capacity", "all"), "show_type_filter": show_type, "show_types": Show.SHOW_TYPES, "coverage_label": _human_duration(covered), "alerts": _alerts(occurrences)})
 
 def week_view(request):
+    from .media_queue import effective_preparation_status
+    from .publication_workspace import pending_reviews
     station = resolve_active_station(request)
     try:
         selected = date.fromisoformat(request.GET.get("date", "")) if request.GET.get("date") else timezone.localdate()
@@ -2458,9 +2515,28 @@ def week_view(request):
     occurrences = Occurrence.objects.filter(
         station=station, status="planned",
         starts_at__lt=end,
-    ).select_related("show", "episode", "weekly_assignment", "recurrence_slot", "preparation").order_by("starts_at") if station else []
+    ).select_related("show", "episode", "weekly_assignment", "recurrence_slot", "preparation", "asset").order_by("starts_at") if station else []
     occurrences = [item for item in occurrences if item.ends_at > start]
-    for item in occurrences: item.readiness = preparation_readiness(item)
+    reviews = pending_reviews(station, occurrences)
+    week_reviews = {}
+    video_states = {}
+    if station and view_mode == "schedule":
+        jobs = PreparationBatchItem.objects.filter(
+            asset_id__in={play.asset_id for play in occurrences if play.asset_id},
+            batch__target__station=station, batch__removed_from_list=False,
+        ).exclude(batch__status__in=("draft", "cancelled")).select_related("asset", "batch__target").order_by("pk")
+        for job in jobs:
+            state, _ = effective_preparation_status(job)
+            label = {"failed": "Preparation failed", "blocked": "Check preparation",
+                     "ready": "Video ready", "queued": "Preparation queued"}.get(state, state.capitalize())
+            video_states.setdefault(job.asset_id, {})[job.batch.target_id] = f"{job.batch.target.name} · {label}"
+    for item in occurrences:
+        if view_mode == "schedule":
+            item.video_states = list(video_states.get(item.asset_id, {}).values())
+            if not item.video_states:
+                item.readiness = preparation_readiness(item)
+        for review in reviews.get(item.pk, {}).values():
+            week_reviews[review.pk] = review
     day_segments = []
     for day in days:
         day_start = timezone.make_aware(datetime.combine(day, datetime.min.time()), tz)
@@ -2490,6 +2566,7 @@ def week_view(request):
     if view_mode == "schedule" and station:
         week_columns = planned_columns(station, selected, occurrences, capacity)
     return render(request, "calendar_week.html", {
+        "week_reviews": week_reviews.values(),
         "title": "Week plan", "view_mode": view_mode, "occurrences": occurrences,
         "day_segments": day_segments, "week_days": days, "week_columns": week_columns,
         "selected_date": selected, "previous_week": selected - timedelta(days=7),

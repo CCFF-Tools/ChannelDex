@@ -488,7 +488,8 @@ class Occurrence(models.Model):
     def ends_at(self): return self.starts_at + timedelta(seconds=self.planned_duration_seconds)
     @property
     def over_slot(self):
-        return bool(self.episode and self.episode.runtime_seconds and self.episode.runtime_seconds > self.planned_duration_seconds)
+        runtime = self.actual_runtime_seconds
+        return runtime is not None and runtime > self.planned_duration_seconds
     def save(self, *args, **kwargs):
         skip_revision = kwargs.pop("skip_revision", False)
         if self.pk and not skip_revision:

@@ -79,3 +79,16 @@ checks run; this acceptance document is not a claim that validation has passed.
 - A review opened from a weekly plan starts with that station week. A review opened from a specific play preselects it. The operator can expand the list to all dates.
 - Let operators select a catalog video before preparation begins. Keep the chosen identity and any existing job fixed as verification completes. Bind the resulting evidence to the signed approval review. Older saved reviews retain their original checks.
 - Refuse stale delivery confirmations, observations outside the current attempt, and restores over an unrelated schedule. A rejected check before any remote write keeps the previous delivery status. Uncertain writes still require reconciliation.
+
+## Work through approval
+
+**Accepted** direction is to minimize repeated choices from Work through scheduling and approval. Operators can still catalog a file on its own or plan showings before the file is prepared.
+
+**Proposed** interaction in this pass
+
+1. Open **Add media** from Work. Choosing files starts inspection. A unique show name or code at the start of a filename can suggest editable episode details. Confirm an existing file’s identity explicitly.
+2. Leave **First showing** at **Schedule later** or choose a premiere. Check the proposed repeats, file and optional playback destination together. An explicit save links the selected file to the new showings. Choosing a destination also requests media preparation.
+3. For a single scheduled group with a destination, continue straight to the saved review. Separate destinations or premiere weeks have separate reviews. Work and Schedule reopen the matching review while the planned revisions are current. Failed jobs lead to the affected file. Work derives outstanding actions from these records.
+4. For eligible additions, **Compare with device schedule** requests local file generation, a read of the selected device’s current schedule and a comparison. The operator reviews the exact changes before approving. Staging, activation and confirmation retain their own controls. Edits, removals and recovery retain their existing checks.
+
+The changes reuse the existing routes, schedule records and job queue. Previously saved intake reviews keep their original confirmation behavior. A planned or approved showing supplies no evidence of airing.

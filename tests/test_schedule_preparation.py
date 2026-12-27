@@ -71,7 +71,9 @@ class SchedulePreparationAcceptanceTests(TestCase):
             publication_snapshot,
         )
 
-        preparation = PreparationBatch.objects.create(target=self.target)
+        # Only submitted batches appear in Preparation activity. A draft is
+        # still waiting for the owner's consent and cannot represent a job.
+        preparation = PreparationBatch.objects.create(target=self.target, status="approved")
         self.asset.local_path = "/private/one.mxf"
         self.asset.save(update_fields=["local_path"])
         if queued:
@@ -105,6 +107,13 @@ class SchedulePreparationAcceptanceTests(TestCase):
 
     def test_queued_job_can_establish_identity_after_scheduling(self):
         self._finish_preparation_after_scheduling(queued=True)
+
+    def test_draft_preparation_does_not_link_to_an_unsubmitted_job(self):
+        batch = confirm_schedule_preparation(self.target, [self.choice()], self.preview()["snapshot"])
+        draft = PreparationBatch.objects.create(target=self.target, status="draft")
+        draft.items.create(asset=self.asset)
+        self.assertIsNone(publication_readiness(batch)["waiting"][0].current_job)
+        self.assertFalse(publication_readiness(batch)["ready"])
 
     def test_occurrence_change_after_review_is_stale(self):
         review = self.preview()

@@ -24,6 +24,7 @@ from .models import (
     UploadedOccurrenceCoverage,
     WeeklyEpisodeAssignment,
 )
+from .publication_workspace import pending_reviews
 from .services import calendar_capacity, schedule_alerts
 
 WAITING_STATES = {"queued", "encoding", "validating", "transferring", "verifying"}
@@ -142,14 +143,18 @@ def build_daily_work(station, selected_date):
             by_asset.setdefault(occurrence.asset_id, []).append(occurrence)
 
     devices = list(station.devices.all().order_by("name", "pk"))
+    configured_ids = set(station.devices.filter(ultranexus_settings__is_current=True).values_list("pk", flat=True))
     actions = OrderedDict()
     waiting = []
+    reviews = pending_reviews(station, horizon_occurrences)
+    review_items = {}
+    preparation_cards = {}
 
     # Failed, blocked, and stale preparations are the canonical recovery state.
     batch_items = PreparationBatchItem.objects.filter(
         batch__target__station=station,
         batch__removed_from_list=False,
-    ).select_related("asset", "batch__target", "asset__episode")
+    ).exclude(batch__status__in=("draft", "cancelled")).select_related("asset", "batch__target", "asset__episode")
     for batch_item in batch_items:
         state, blocker = effective_preparation_status(batch_item)
         target = batch_item.batch.target
@@ -160,18 +165,26 @@ def build_daily_work(station, selected_date):
         uses = [o.display_label for o in by_asset.get(asset.pk, [])]
         asset_label = asset.file_name or asset.legacy_label or str(asset)
         if state in WAITING_STATES:
-            waiting.append(_item(
+            uses_in_order = by_asset.get(asset.pk, [])
+            card = _item(
                 f"preparation:{asset.pk}:{target.pk}",
                 f"Preparing {asset_label}",
-                "Preparation is in progress and will remain visible here until it needs operator attention.",
-                _context_url("media-queue", selected_date) + f"&asset={asset.pk}", destination=destination,
-            ))
+                f"{state.capitalize()} for {target.name}.",
+                _url("media-queue") + f"?batch={batch_item.batch_id}#item-{batch_item.pk}", destination=destination,
+                needed_at=_when(uses_in_order[0].starts_at, station) if uses_in_order else None,
+            )
+            waiting.append(card)
+            preparation_cards[asset.pk, target.pk] = card
         elif state in ACTIONABLE_STATES or batch_item.approval_1_status == "stale":
             reason = blocker or "Preparation needs review before this destination can use the media."
             item = _add(actions, f"preparation:{asset.pk}:{target.pk}",
                         f"Review preparation for {asset_label}", reason,
-                        _context_url("media-queue", selected_date) + f"&asset={asset.pk}",
-                        destination=destination, group="attention")
+                        _url("media-queue") + f"?batch={batch_item.batch_id}#item-{batch_item.pk}",
+                        destination=destination, group="attention",
+                        needed_at=_when(by_asset[asset.pk][0].starts_at, station) if uses else None,
+                        sort_at=by_asset[asset.pk][0].starts_at if uses else None)
+            item["action_label"] = "Check preparation"
+            preparation_cards[asset.pk, target.pk] = item
             item["_uses"].extend(uses)
 
     # Planned media and exact-revision upload coverage.
@@ -183,10 +196,23 @@ def build_daily_work(station, selected_date):
         when = _when(occurrence.starts_at, station)
         if occurrence.item_type in {"episode", "media"} and asset is None:
             identity = f"episode:{occurrence.episode_id}" if occurrence.episode_id else f"occurrence:{occurrence.pk}"
-            item = _add(actions, f"asset:{identity}", f"Add media for {label}",
-                 "This planned item has no media asset attached.",
-                 _context_url("occurrence-workbench", selected_date, occurrence.pk),
-                     needed_at=when, group="attention", sort_at=occurrence.starts_at)
+            url = _context_url("occurrence-workbench", selected_date, occurrence.pk)
+            action = "Add media"
+            if occurrence.episode_id:
+                if not occurrence.episode.assets.exists():
+                    url = _url("connected-intake") + f"?episode={occurrence.episode_id}"
+                elif (occurrence.weekly_assignment_id and not occurrence.is_exception and devices
+                      and occurrence.starts_at > timezone.now()):
+                    identity = f"assignment:{occurrence.weekly_assignment_id}"
+                    url = _url("schedule-prepare") + f"?date={when[:10]}&assignment={occurrence.weekly_assignment_id}"
+                    action = "Choose video"
+                else:
+                    url = _url("occurrence-edit", occurrence.pk) + "#id_asset"
+                    action = "Choose video"
+            item = _add(actions, f"asset:{identity}", f"{action} for {label}",
+                        "Choose the video for this planned showing.", url,
+                        needed_at=when, group="attention", sort_at=occurrence.starts_at)
+            item["action_label"] = action
             item["_uses"].append(f"{label} at {when}")
         if asset is None:
             # Missing media is the next meaningful action. Delivery cannot be
@@ -195,9 +221,11 @@ def build_daily_work(station, selected_date):
         asset_prep = getattr(asset, "preparation_record", None)
         relevant_items = list(PreparationBatchItem.objects.filter(
             asset=asset, batch__target__station=station, batch__removed_from_list=False,
-        ).exclude(batch__status="cancelled").select_related("batch__target"))
+        ).exclude(batch__status__in=("draft", "cancelled")).select_related("batch__target"))
         relevant_device_ids = set(occurrence.programming.values_list("device_id", flat=True))
         relevant_device_ids.update(item.batch.target_id for item in relevant_items)
+        play_reviews = reviews.get(occurrence.pk, {})
+        relevant_device_ids.update(play_reviews)
         relevant_devices = [device for device in devices if device.pk in relevant_device_ids]
         target_ready = {device.pk: bool(schedule_ready_binding(asset, device)) for device in relevant_devices}
         source_missing = not asset.local_path or not Path(asset.local_path).is_file() or (asset_prep and asset_prep.source_available == "no")
@@ -220,37 +248,104 @@ def build_daily_work(station, selected_date):
                 states = {effective_preparation_status(item)[0] for item in target_items}
                 if states & (WAITING_STATES | ACTIONABLE_STATES) or any(item.approval_1_status == "stale" for item in target_items):
                     continue
-                _add(actions, f"preparation:{asset.pk}:{device.pk}", f"Prepare media for {label}",
-                     f"The local source is available but is not prepared for {device.name}.",
-                     _context_url("media-queue", selected_date) + f"&asset={asset.pk}&target={device.pk}",
-                     needed_at=when, destination=device.destination_label, group="attention", sort_at=occurrence.starts_at)
+                configured = device.pk in configured_ids
+                url = (_url("connected-intake") + f"?asset={asset.pk}&target={device.pk}" if configured
+                       else _url("device-settings", device.pk))
+                card = _add(actions, f"preparation:{asset.pk}:{device.pk}", f"Prepare media for {label}",
+                            f"Prepare this video for {device.name}." if configured else f"Set up {device.name} to prepare this video.",
+                            url, needed_at=when, destination=device.destination_label, group="attention",
+                            sort_at=occurrence.starts_at)
+                card["action_label"] = "Prepare media" if configured else "Set up device"
+                preparation_cards[asset.pk, device.pk] = card
 
         covered = _active_coverage(occurrence)
         covered_devices = set(covered.values_list("upload__device_id", flat=True))
-        relevant_device_ids = set(occurrence.programming.values_list("device_id", flat=True))
-        relevant_device_ids.update(item.batch.target_id for item in relevant_items)
         relevant_devices = relevant_devices or [None]
         for device in relevant_devices:
+            if device and device.pk in covered_devices:
+                continue
+            batch = play_reviews.get(device.pk) if device else None
+            if batch:
+                review_items.setdefault(batch.pk, (batch, occurrence))
+                continue
             if device is None:
                 if covered_devices:
+                    continue
+                if asset.local_path and not source_missing:
+                    if not configured_ids:
+                        item = _add(actions, "setup:device", "Set up a playback device",
+                                    "A destination is needed to prepare scheduled videos.", _url("device-list"),
+                                    needed_at=when, group="attention", sort_at=occurrence.starts_at)
+                        item["action_label"] = "Set up device"
+                        continue
+                    item = _add(actions, f"destination:{asset.pk}", f"Prepare media for {label}",
+                                "Choose where to prepare this scheduled video.",
+                                _url("connected-intake") + f"?asset={asset.pk}",
+                                needed_at=when, group="attention", sort_at=occurrence.starts_at)
+                    item["action_label"] = "Prepare media"
                     continue
                 destination = None
                 destination_text = "No active upload coverage exists for this exact schedule revision."
                 identity = f"episode:{occurrence.episode_id}" if occurrence.episode_id else f"asset:{asset.pk}"
                 action_key = f"coverage:{identity}:unscoped"
-            elif device.pk not in covered_devices:
+            else:
+                if (asset.pk, device.pk) in preparation_cards and not source_missing and not target_ready[device.pk]:
+                    continue
                 destination = device.destination_label
                 destination_text = f"No active upload coverage exists for this exact schedule revision on {device.name}."
                 identity = f"episode:{occurrence.episode_id}" if occurrence.episode_id else f"asset:{asset.pk}"
                 action_key = f"coverage:{identity}:{device.pk}"
-            else:
-                continue
+            url = _context_url("occurrence-workbench", selected_date, occurrence.pk)
+            if device and target_ready[device.pk]:
+                if occurrence.weekly_assignment_id and not occurrence.is_exception:
+                    assignment = occurrence.weekly_assignment_id
+                    action_key = f"coverage:assignment:{assignment}:{device.pk}"
+                    url = (_url("schedule-prepare") + f"?date={when[:10]}&target={device.pk}"
+                           f"&assignment={assignment}&asset_{assignment}={asset.pk}")
+                else:
+                    url = _url("schedule-publish") + f"?date={when[:10]}&play={occurrence.pk}&target={device.pk}"
             item = _add(actions, action_key,
                      f"Review delivery for {label}",
                      destination_text,
-                     _context_url("occurrence-workbench", selected_date, occurrence.pk),
+                     url,
                      needed_at=when, destination=destination, group="upcoming", sort_at=occurrence.starts_at)
             item["_uses"].append(f"{label} at {when}")
+
+    # A separate showing without a destination may need the same file sooner.
+    # Fold that deadline into a single known destination, never guess between two.
+    by_destination = {}
+    for (asset_id, _target_id), card in preparation_cards.items():
+        by_destination.setdefault(asset_id, []).append(card)
+    for asset_id, cards in by_destination.items():
+        if len(cards) == 1:
+            unscoped = actions.pop(("attention", f"destination:{asset_id}"), None)
+            card = cards[0]
+            if unscoped and card.get("sort_at") and unscoped["sort_at"] < card["sort_at"]:
+                card["needed_at"] = unscoped["needed_at"]
+                card["sort_at"] = unscoped["sort_at"]
+                card["_sort"] = (0, card["sort_at"], card["key"])
+    if any(card.get("action_label") == "Set up device" for card in preparation_cards.values()):
+        actions.pop(("attention", "setup:device"), None)
+    for batch, first in review_items.values():
+        title = f"Schedule review · {batch.target.name}"
+        plays = batch.review_plays
+        reason = f"{first.display_label} · {len(plays)} showing{'s' if len(plays) != 1 else ''}"
+        when = _when(first.starts_at, station)
+        if batch.active_jobs:
+            waiting.append(_item(f"review:{batch.pk}", title, f"Preparing comparison for {reason}.",
+                                 batch.resume_url, needed_at=when))
+            continue
+        if batch.status == "previewed":
+            preparing = [preparation_cards[s.occurrence.asset_id, batch.target_id] for s in plays
+                         if (s.occurrence.asset_id, batch.target_id) in preparation_cards
+                         and not schedule_ready_binding(s.occurrence.asset, batch.target)]
+            if preparing:
+                for card in preparing:
+                    card.setdefault("review_urls", {})[batch.pk] = batch.resume_url
+                continue
+        item = _add(actions, f"review:{batch.pk}", title, reason, batch.resume_url,
+                    needed_at=when, group="upcoming", sort_at=first.starts_at)
+        item["action_label"] = "Continue delivery" if batch.approval_2_status == "approved" else "Review schedule"
 
     # Capacity marks genuinely unplanned time as a separate schedule action.
     # Virtual-channel filler inside a reservation is intentionally not included.
@@ -263,7 +358,7 @@ def build_daily_work(station, selected_date):
         first_day = min(unplanned_days)
         labels = ", ".join(day.strftime("%b %-d") for day in unplanned_days)
         _add(actions, "unplanned:summary", "Review unplanned time",
-             f"Coverage intervals without an explicit schedule item: {labels}.",
+             f"Check the gaps in the plan for {labels}.",
              _context_url("day-view", first_day), needed_at=first_day.isoformat(), group="upcoming",
              sort_at=timezone.make_aware(datetime.combine(first_day, time.min), tz))
 
@@ -273,10 +368,11 @@ def build_daily_work(station, selected_date):
             continue
         when = _when(occurrence.starts_at, station)
         if occurrence.item_type in {"episode", "media"} and occurrence.asset_id and occurrence.actual_runtime_seconds is None:
-            identity = f"episode:{occurrence.episode_id}" if occurrence.episode_id else f"occurrence:{occurrence.pk}"
-            item = _add(actions, f"runtime:{identity}", f"Record runtime for {occurrence.display_label}",
-                 "Runtime is unknown; review the plan before relying on this fixed slot.",
-                 _context_url("occurrence-workbench", selected_date, occurrence.pk), needed_at=when, group="upcoming", sort_at=occurrence.starts_at)
+            url = _url("asset-edit", occurrence.asset_id) + f"?return=work&date={selected_date.isoformat()}#id_runtime_seconds_0"
+            item = _add(actions, f"runtime:asset:{occurrence.asset_id}", f"Record runtime for {occurrence.display_label}",
+                        "Enter the video duration to check that it fits the scheduled time.",
+                        url, needed_at=when, group="upcoming", sort_at=occurrence.starts_at)
+            item["action_label"] = "Enter duration"
             item["_uses"].append(f"{occurrence.display_label} at {when}")
         if occurrence.over_slot:
             _add(actions, f"overrun:{occurrence.pk}", f"Review overrun for {occurrence.display_label}",
@@ -304,7 +400,8 @@ def build_daily_work(station, selected_date):
                     key = f"assignment:{slot.show_id}:{week_start.isoformat()}"
                     _add(actions, key, f"Choose episode for {slot.show.title}",
                          "This reserved premiere time has no episode or explicit No program choice.",
-                         _context_url("bulk-premiere-planner", selected_date, slot.show_id),
+                         _context_url("bulk-premiere-planner", selected_date, slot.show_id)
+                         + f"&first_premiere_date={cursor.isoformat()}",
                          needed_at=cursor.strftime("%Y-%m-%d"), group="upcoming",
                          sort_at=timezone.make_aware(datetime.combine(cursor, time.min), tz))
             cursor += timedelta(days=1)
@@ -328,7 +425,7 @@ def build_daily_work(station, selected_date):
         if episode.pk not in scheduled_episode_ids and not episode.assets.exists():
             _add(actions, f"catalog:{episode.pk}", f"Add media for {episode.show.title} · {episode.title}",
                  "No scheduled date; catalog work is lower priority and has no invented deadline.",
-                 _context_url("asset-create", selected_date) + f"&episode={episode.pk}", group="housekeeping")
+                 _url("connected-intake") + f"?episode={episode.pk}", group="housekeeping")
 
     groups = []
     titles = (("attention", "Needs attention"), ("upcoming", "Upcoming work"), ("past", "Past exceptions"), ("housekeeping", "Library housekeeping"))
