@@ -60,7 +60,9 @@ class CycleReviewContextTests(TestCase):
         self.assertEqual(response.status_code, 200)
         assignments = [assignment.pk for assignment, _assets in response.context["cycle_options"]]
         self.assertEqual(assignments, [self.prior.pk])
-        self.assertContains(response, "Review cycle delivery")
+        self.assertContains(response, "Choose episode videos")
+        self.assertContains(response, "one.mxf · Encoded · v1")
+        self.assertContains(response, "No preparation recorded for WinLGX A")
         self.assertNotContains(response, "Foreign Episode")
 
     def test_foreign_target_and_assignment_are_rejected_without_leaking_context(self):

@@ -5,7 +5,7 @@
 
 <div class="action-bar">
   {% if occurrence.episode %}<a class="button-link primary" href="{% url 'connected-intake' %}?show={{ occurrence.show_id }}&amp;episode={{ occurrence.episode_id }}{% if occurrence.asset_id %}&amp;asset={{ occurrence.asset_id }}{% endif %}">{% if occurrence.asset_id %}Prepare or replace media{% else %}Add media{% endif %}</a>{% elif occurrence.asset_id %}<a class="button-link primary" href="{% url 'connected-intake' %}?asset={{ occurrence.asset_id }}">Prepare or replace media</a>{% elif occurrence.item_type != 'live' %}<a class="button-link primary" href="{% url 'connected-intake' %}">Add media</a>{% endif %}
-  <a class="button-link" href="{% url 'schedule-publish' %}?date={{ selected_date|date:'Y-m-d' }}">Review publication</a>
+  <a class="button-link" href="{% url 'schedule-publish' %}?date={{ selected_date|date:'Y-m-d' }}&amp;play={{ occurrence.pk }}">Review schedule change</a>
   <a class="button-link" href="{% url 'occurrence-edit' occurrence.pk %}">Change play</a>
   {% if occurrence.episode %}<a class="button-link" href="{% url 'episode-detail' occurrence.episode_id %}">Open episode</a>{% endif %}
 </div>

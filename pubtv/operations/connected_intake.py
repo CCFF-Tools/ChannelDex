@@ -16,7 +16,6 @@ from types import SimpleNamespace
 from uuid import UUID, uuid4, uuid5
 from zoneinfo import ZoneInfo
 
-from django.contrib import messages
 from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.http import HttpResponseBadRequest
@@ -71,7 +70,7 @@ def suggest_metadata(filename: str, *, show: Show | None = None, context: str = 
     title_stem = stem if not match else stem[:match.start()] + stem[match.end():]
     cleaned = re.sub(r"[._-]+", " ", title_stem).strip()
     return {"show_id": show.pk if show else None, "show_title": show.title if show else "",
-            "episode_title": cleaned[:160], "episode_number": number,
+            "episode_title": cleaned[:160], "episode_number": number or "",
             "context": context[:500], "confidence": "medium" if number else "low"}
 
 
@@ -84,6 +83,8 @@ def _payload(draft):
 
 
 def _save_payload(draft, payload, *, expected_revision=None, state="draft"):
+    if draft.state == "complete":
+        raise ValueError("This media was already saved. Start a new draft to add more files.")
     if expected_revision not in (None, ""):
         try:
             expected = int(expected_revision)
@@ -108,6 +109,8 @@ def _save_payload(draft, payload, *, expected_revision=None, state="draft"):
 @transaction.atomic
 def _save_error(draft, payload, message, *, expected_revision=None):
     locked = _draft_model().objects.select_for_update().get(pk=draft.pk)
+    if locked.state == "complete":
+        return locked, False
     if expected_revision not in (None, ""):
         try:
             expected = int(expected_revision)
@@ -160,7 +163,8 @@ def add_source_paths(draft, paths: Iterable[str], *, expected_revision=None, pro
     with transaction.atomic():
         locked = Model.objects.select_for_update().get(pk=draft.pk)
         payload = _payload(locked)
-        payload["pending_paths"] = selected_paths
+        payload.update(pending_paths=selected_paths, review_groups=[], review_tokens=[], step="inspect")
+        payload.pop("metadata_binding", None)
         context = intake_context or {}
         if context:
             payload["intake_context"] = {
@@ -202,10 +206,15 @@ def add_source_paths(draft, paths: Iterable[str], *, expected_revision=None, pro
                                       "asset_name": asset.file_name if asset else ""},
                          "dates": {}, "encoding_mode": "needs_encoding", "duplicate_action": "",
                          "status": "inspected"})
-            if asset:
-                rows[-1]["encoding_mode"] = "already_encoded" if asset.kind == "encoded" else "needs_encoding"
-                rows[-1]["duplicate_action"] = "reuse"
-                rows[-1]["existing_asset_id"] = asset.pk
+            matches = _assets_at_path(rows[-1], locked.station)
+            matched = next((item for item in matches if item == asset), None)
+            if matched is None and matches:
+                matched = matches[0]
+            if matched:
+                _attach_match(rows[-1], matched)
+                if matched == asset:
+                    # An explicit Library → prepare link already identifies the version.
+                    rows[-1]["duplicate_action"] = "reuse"
             known.add(facts["key"])
         payload.update(step="inspect" if rows else "select", rows=rows,
                        pending_paths=[path for path, _message in failures])
@@ -251,20 +260,38 @@ def _posted_rows(request, current_rows):
     return rows
 
 
-def _existing_asset(row, station, episode=None):
-    file_path = (row.get("file") or {}).get("path", "")
-    if not file_path:
-        return None
-    query = MediaAsset.objects.filter(station=station).exclude(local_path="")
-    query = query.filter(episode=episode) if episode else query.filter(episode__isnull=True)
-    selected = Path(file_path).resolve()
-    for asset in query.order_by("-pk"):
-        try:
-            if Path(asset.local_path).resolve() == selected:
-                return asset
-        except (OSError, RuntimeError):
-            continue
-    return None
+@transaction.atomic
+def _remove_draft_row(draft, request):
+    """Remove a file reference from an open draft, retaining the other edits."""
+    locked = _draft_model().objects.select_for_update().get(pk=draft.pk)
+    payload = _payload(locked)
+    position = request.POST.get("remove_row", "")
+    revision = request.POST.get("revision")
+    if not revision or position not in {str(i) for i in range(1, len(payload["rows"]) + 1)}:
+        raise ValueError("Reload this draft before removing a file.")
+    rows = _posted_rows(request, payload["rows"])
+    rows.pop(int(position) - 1)
+    payload.update(rows=rows, step="inspect" if rows else "select", review_groups=[], review_tokens=[])
+    payload.pop("metadata_binding", None)
+    return _save_payload(locked, payload, expected_revision=revision)
+
+
+def _attach_match(row, asset):
+    episode = asset.episode
+    row["matched_media"] = {
+        "asset_id": asset.pk, "asset_name": asset.file_name, "version": asset.version,
+        "episode_id": asset.episode_id, "episode_title": episode.title if episode else "",
+        "show_id": episode.show_id if episode else None,
+        "show_title": episode.show.title if episode else "",
+    }
+    row["existing_asset_id"] = asset.pk
+    row["encoding_mode"] = "already_encoded" if asset.kind == "encoded" else "needs_encoding"
+    row["kind"] = "episode" if episode else "reusable"
+    if episode:
+        row["metadata"].update(show_id=episode.show_id, episode_id=episode.pk,
+                               episode_title=episode.title, episode_number=episode.episode_number or "")
+    else:
+        row["metadata"]["asset_name"] = asset.file_name
 
 
 def _assets_at_path(row, station):
@@ -273,7 +300,8 @@ def _assets_at_path(row, station):
         return []
     selected = Path(file_path).resolve()
     matches = []
-    for asset in MediaAsset.objects.filter(station=station).exclude(local_path="").select_related("episode"):
+    for asset in (MediaAsset.objects.filter(station=station).exclude(local_path="")
+                  .select_related("episode__show").order_by("-pk")):
         try:
             if Path(asset.local_path).resolve() == selected:
                 matches.append(asset)
@@ -304,9 +332,16 @@ def _validate_rows(rows, station):
             episode = Episode.objects.filter(pk=episode_id, show=show, archived_at__isnull=True).first() if episode_id.isdigit() else None
             if episode_id != "new" and episode is None:
                 raise ValueError(f"Row {index}: the selected episode is unavailable in this station.")
-            title = str(metadata.get("episode_title") or (episode.title if episode else "")).strip()
+            title = episode.title if episode else str(metadata.get("episode_title") or "").strip()
             if episode is None and not title:
                 raise ValueError(f"Row {index}: enter an episode title or choose an existing episode.")
+            if episode:
+                metadata["episode_number"] = episode.episode_number or ""
+            else:
+                number = str(metadata.get("episode_number") or "")
+                if number and (not number.isascii() or not number.isdigit() or len(number) > 10 or int(number) > 2147483647):
+                    raise ValueError(f"Row {index}: enter a whole episode number or leave it blank.")
+            metadata["asset_name"] = ""
             metadata.update(episode_title=title[:160], show_id=show.pk,
                             episode_id=episode.pk if episode else None)
         else:
@@ -333,22 +368,30 @@ def _validate_rows(rows, station):
             except (OSError, RuntimeError) as exc:
                 raise ValueError(f"Row {index}: the selected file is unavailable; choose it again.") from exc
             if (stat.st_size, stat.st_mtime_ns) != (facts.get("size"), facts.get("mtime_ns")):
-                raise ValueError(f"Row {index}: the source changed after inspection; inspect it again.")
+                raise ValueError(f"Row {index}: the file changed. Remove it from this draft and add it again.")
             if item.get("encoding_mode") not in {"needs_encoding", "already_encoded"}:
                 raise ValueError(f"Row {index}: choose whether the file needs encoding.")
         path_matches = _assets_at_path(item, station)
-        if episode is None and any(asset.episode_id for asset in path_matches):
-            matched = next(asset for asset in path_matches if asset.episode_id)
-            raise ValueError(
-                f"Row {index}: this file is already catalogued for {matched.episode.title}; "
-                "choose that existing episode and then choose reuse or corrected version."
-            )
-        if kind == "reusable" and any(asset.episode_id for asset in path_matches):
-            raise ValueError(f"Row {index}: this file is already episode media; choose its existing episode.")
-        existing = _existing_asset(item, station, episode)
+        match_id = (item.get("matched_media") or {}).get("asset_id")
+        existing = next((asset for asset in path_matches if asset.pk == match_id), None)
+        if match_id and not existing:
+            raise ValueError(f"Row {index}: the catalog record changed. Remove the file from this draft and add it again.")
+        if path_matches and not existing:
+            # A file may enter the catalog while an older draft is open.
+            _attach_match(row, path_matches[0])
+            row["duplicate_action"] = ""
+            raise ValueError(f"Row {index}: this file is now in the catalog. Choose how to use it.")
+        if existing:
+            if existing.episode_id != (episode.pk if episode else None) or (not existing.episode_id and kind != "reusable"):
+                raise ValueError(f"Row {index}: this file already belongs to a catalog record. "
+                                 "Choose that detected episode or select another file.")
+            if item.get("duplicate_action") not in {"reuse", "new_version"}:
+                raise ValueError(f"Row {index}: choose whether to reuse this record or add a corrected version.")
+            if item["duplicate_action"] == "reuse":
+                item["encoding_mode"] = "already_encoded" if existing.kind == "encoded" else "needs_encoding"
+        else:
+            item["duplicate_action"] = ""
         item["existing_asset_id"] = existing.pk if existing else None
-        if existing and item.get("duplicate_action") not in {"reuse", "new_version"}:
-            raise ValueError(f"Row {index}: this exact path is already catalogued; choose reuse or add a corrected version.")
         if episode and item.get("duplicate_action") != "reuse":
             item["future_plays"] = [{"id": occurrence.pk,
                 "starts_at": occurrence.starts_at.astimezone(ZoneInfo(station.timezone)).isoformat(),
@@ -388,6 +431,7 @@ def _review_rows(rows):
 def _binding(rows):
     stable = [{"file": {key: (row.get("file") or {}).get(key) for key in ("path", "size", "mtime_ns", "key")},
         "kind": row.get("kind"), "metadata": row.get("metadata"), "dates": row.get("dates"),
+        "existing_asset_id": row.get("existing_asset_id"),
         "encoding_mode": row.get("encoding_mode"), "duplicate_action": row.get("duplicate_action")} for row in rows]
     return hashlib.sha256(json.dumps(stable, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
@@ -401,6 +445,11 @@ def _selected_group_date(group):
         return None
     if any(not value for value in dates):
         raise ValueError("Choose a premiere date for every episode marked for planning.")
+    try:
+        for value in dates:
+            date.fromisoformat(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Choose premiere dates from the available show choices.") from exc
     return dates[0]
 
 
@@ -411,6 +460,35 @@ def _validate_requested_cycles(group, proposal):
     proposed = [cycle["premiere_date"] for cycle in proposal.get("cycles", [])]
     if requested != proposed:
         raise ValueError("The selected premiere dates do not form this show's next exact premiere run; use the reviewed suggested dates.")
+
+
+def _validate_group_premiere_choices(group, station):
+    """Reject typed or stale dates before building an exact schedule proposal."""
+    from .premiere_planning import premiere_candidates
+
+    requested = [row.get("dates", {}).get("premiere_date") for _position, row in group
+                 if row.get("dates", {}).get("plan")]
+    if not requested:
+        return
+    show = Show.objects.get(pk=group[0][1]["metadata"]["show_id"], station=station)
+    candidates = premiere_candidates(show, page_size=max(12, len(group)))
+    if not candidates:
+        raise ValueError(
+            f"{show.title} has no active premiere dates. Configure an active premiere slot, "
+            "then return to this media draft."
+        )
+    by_date = {candidate["date"].isoformat(): candidate for candidate in candidates}
+    for value in requested:
+        candidate = by_date.get(value)
+        if candidate is None:
+            raise ValueError(
+                f"{value} is not one of {show.title}'s available premiere choices. "
+                "Choose a date shown for this show."
+            )
+        if candidate["occupied"] or candidate["replaceable"]:
+            raise ValueError(
+                f"{value} is already assigned for {show.title}. Choose the next available premiere."
+            )
 
 
 @transaction.atomic
@@ -430,11 +508,13 @@ def resolve_rows(draft, rows, *, expected_revision=None):
     review_groups = []
     for (show_id, target_id), group in _groups(validated).items():
         first_date = _selected_group_date(group)
+        _validate_group_premiere_choices(group, locked.station)
         if target_id is None:
             proposal = _no_target_preview(group, locked.station) if first_date else None
             _validate_requested_cycles(group, proposal)
             review_groups.append({"show_id": show_id, "target_id": None, "review_token": "",
-                "first_premiere_date": first_date, "positions": [p for p, _r in group]})
+                "first_premiere_date": first_date, "positions": [p for p, _r in group],
+                "proposal_fingerprint": proposal["fingerprint"] if proposal else ""})
             continue
         show = Show.objects.get(pk=show_id, station=locked.station)
         target = Device.objects.get(pk=target_id, station=locked.station)
@@ -462,8 +542,11 @@ def resolve_rows(draft, rows, *, expected_revision=None):
     return _save_payload(locked, payload, expected_revision=locked.revision)
 
 
-def _next_version(episode):
-    versions = MediaAsset.objects.filter(episode=episode).values_list("version", flat=True)
+def _next_version(episode, *, station, row):
+    if episode:
+        versions = MediaAsset.objects.filter(episode=episode).values_list("version", flat=True)
+    else:
+        versions = [asset.version for asset in _assets_at_path(row, station) if not asset.episode_id]
     numbers = [int(value[1:]) for value in versions if value.startswith("v") and value[1:].isdigit()]
     return f"v{max(numbers or [0]) + 1}"
 
@@ -499,7 +582,7 @@ def _save_catalog_row(station, row, *, actor="owner"):
     name = metadata.get("asset_name") or (row.get("file") or {}).get("name")
     asset = MediaAsset.objects.create(station=station, episode=episode, file_name=name,
         kind="encoded" if row.get("encoding_mode") == "already_encoded" else "source",
-        version=_next_version(episode) if episode else "v1", local_path=str(path) if path else "",
+        version=_next_version(episode, station=station, row=row), local_path=str(path) if path else "",
         runtime_seconds=(row.get("file") or {}).get("runtime_seconds"),
         runtime_provenance="measured" if (row.get("file") or {}).get("runtime_seconds") else "")
     AuditEvent.objects.create(station=station, actor=actor, action="create", entity="MediaAsset", entity_id=asset.pk,
@@ -566,6 +649,8 @@ def confirm_draft(draft, *, expected_revision, actor="owner"):
             completed_positions.update(positions); continue
         group = [(position, rows[position]) for position in positions]
         proposal = _no_target_preview(group, locked.station)
+        if proposal and proposal["fingerprint"] != group_info.get("proposal_fingerprint"):
+            raise ValueError("The schedule changed. Check the new dates and review your choices again.")
         planned_cycles = proposal["cycles"] if proposal else []
         saved = [_save_catalog_row(locked.station, row, actor=actor) for _position, row in group]
         assignment_ids = []
@@ -579,9 +664,11 @@ def confirm_draft(draft, *, expected_revision, actor="owner"):
                 audit("create", "WeeklyEpisodeAssignment", assignment,
                       f"Reviewed connected intake premiere planned: {episode.title}", actor)
                 assignment_ids.append(assignment.pk)
-        for episode, asset, created in saved:
+        for (_position, row), (episode, asset, created) in zip(group, saved):
+            corrected = bool(row.get("future_plays"))
             future = list(Occurrence.objects.filter(station=locked.station, episode=episode,
-                starts_at__gte=timezone.now(), status="planned", is_exception=False).values_list("pk", flat=True)) if episode else []
+                starts_at__gte=timezone.now(), status="planned", is_exception=False)
+                .values_list("pk", flat=True)) if episode and corrected else []
             results.append({"kind": "catalogued", "episode_id": episode.pk if episode else None,
                 "episode_ids": [episode.pk] if episode else [],
                 "asset_id": asset.pk, "created": created, "preparation_blocked": True,
@@ -612,21 +699,29 @@ def confirm_draft(draft, *, expected_revision, actor="owner"):
     return results, True
 
 
-def _suggested_dates(rows, station):
+def _premiere_choice_context(shows):
+    """Use the same slot and assignment rules for initial display and show changes."""
     from .premiere_planning import premiere_candidates
-    result, offsets = {}, {}
-    for index, row in enumerate(rows, 1):
-        if row.get("kind") != "episode" or row.get("dates", {}).get("premiere_date"):
-            continue
-        show_id = str((row.get("metadata") or {}).get("show_id") or "")
-        show = Show.objects.filter(pk=show_id, station=station).first() if show_id.isdigit() else None
-        if not show:
-            continue
-        candidates = [candidate for candidate in premiere_candidates(show) if not candidate["occupied"]]
-        offset = offsets.get(show.pk, 0)
-        if offset < len(candidates):
-            result[index] = candidates[offset]["date"].isoformat(); offsets[show.pk] = offset + 1
-    return result
+
+    choices = {}
+    for show in shows:
+        options = []
+        recommended = False
+        for candidate in premiere_candidates(show):
+            # Intake cannot replace an existing cycle. The bulk planner can
+            # explicitly replace automatic carry-forward with its own review.
+            occupied = bool(candidate["occupied_by"])
+            options.append({
+                "date": candidate["date"].isoformat(),
+                "label": candidate["date"].strftime("%A, %B %-d, %Y")
+                         + candidate["slot"].start_time.strftime(" at %-I:%M %p"),
+                "occupied": occupied,
+                "reason": "Already assigned" if occupied else "Available",
+                "recommended": not occupied and not recommended,
+            })
+            recommended = recommended or not occupied
+        choices[str(show.pk)] = options
+    return choices
 
 
 def _initial_context(request, station):
@@ -685,6 +780,13 @@ def _assert_active_bindings(rows, station):
     for row in rows:
         metadata = row.get("metadata") or {}
         show_id, episode_id = metadata.get("show_id"), metadata.get("episode_id")
+        existing_id = row.get("existing_asset_id")
+        matches = _assets_at_path(row, station)
+        if existing_id:
+            if not any(asset.pk == existing_id and asset.episode_id == episode_id for asset in matches):
+                raise ValueError("The matched record changed. Select the file again before saving.")
+        elif matches:
+            raise ValueError("This file was added to the catalog while you were reviewing it. Review it again.")
         if show_id and not Show.objects.filter(pk=show_id, station=station,
                                                 archived_at__isnull=True).exists():
             raise ValueError("A reviewed show was archived or moved; start a fresh intake review.")
@@ -715,9 +817,11 @@ def connected_intake_view(request, token=None):
         draft, _created = create_draft(station=station)
     payload = _payload(draft); error = payload.get("status", {}).get("message", ""); status = 200
     if request.method == "POST":
-        action = request.POST.get("action", "inspect")
+        action = "remove" if "remove_row" in request.POST else request.POST.get("action", "inspect")
         try:
-            if action == "inspect":
+            if action == "remove":
+                draft = _remove_draft_row(draft, request)
+            elif action == "inspect":
                 paths = _split_paths(request.POST.getlist("paths"))
                 if not paths:
                     raise ValueError("Select one or more local files.")
@@ -730,7 +834,6 @@ def connected_intake_view(request, token=None):
                 draft = resolve_rows(draft, posted, expected_revision=request.POST.get("revision") or None)
             elif action == "confirm":
                 confirm_draft(draft, expected_revision=request.POST.get("revision"))
-                messages.success(request, "Intake confirmed. Catalog and schedule records are saved; preparation remains visible separately.")
                 return redirect(_draft_url(draft))
             else:
                 raise ValueError("Unknown intake action.")
@@ -738,13 +841,14 @@ def connected_intake_view(request, token=None):
         except (ValueError, ValidationError, OSError, KeyError) as exc:
             payload = _payload(draft); message = "; ".join(getattr(exc, "messages", [str(exc)]))
             if action == "resolve":
-                payload["rows"] = locals().get("posted", payload.get("rows", []))
+                payload["rows"] = posted
+                payload.update(step="inspect", review_groups=[], review_tokens=[])
             draft, _preserved = _save_error(draft, payload, message,
                 expected_revision=request.POST.get("revision") or None)
             error = message; status = 400
     draft.refresh_from_db(); payload = _payload(draft)
     review_groups = payload.get("review_groups", [])
-    for group_info in review_groups:
+    for group_info in review_groups if draft.state != "complete" else []:
         if not group_info.get("review_token"):
             group = [(position, payload["rows"][position]) for position in group_info["positions"]]
             try:
@@ -756,16 +860,46 @@ def connected_intake_view(request, token=None):
                 if item.get("date") == group_info.get("first_premiere_date")), None)
     rows = payload.get("rows", [])
     draft_context = _draft_context(payload, station)
-    suggestions = _suggested_dates(rows, station)
-    for index, row in enumerate(rows, 1):
-        row["suggested_premiere_date"] = suggestions.get(index, "")
-    context = {"draft": draft, "rows": rows,
-        "shows": Show.objects.filter(station=station, archived_at__isnull=True).order_by("title"),
-        "targets": Device.objects.filter(station=station, ultranexus_settings__is_current=True).distinct().order_by("name"),
+    editing = draft.state != "complete"
+    shows = list(Show.objects.filter(station=station, archived_at__isnull=True)
+                 .prefetch_related("slots", "weekly_assignments").order_by("title")) if editing else []
+    targets = list(Device.objects.filter(station=station, ultranexus_settings__is_current=True)
+                   .distinct().order_by("name"))
+    premiere_choices = _premiere_choice_context(shows)
+    show_names = {str(show.pk): show.title for show in shows}
+    target_names = {str(target.pk): target.name for target in targets}
+    offsets = {}
+    for row in rows:
+        metadata = row["metadata"]
+        match = row.get("matched_media")
+        if match:
+            row["kind"] = "episode" if match["episode_id"] else "reusable"
+            metadata["show_id"] = match["show_id"]
+        show_id = str(metadata.get("show_id") or "")
+        row["show_name"] = show_names.get(show_id, "")
+        row["destination"] = target_names.get(str(metadata.get("target_id")), "")
+        row["premiere_candidates"] = premiere_choices.get(show_id, [])
+        available = [c for c in row["premiere_candidates"] if not c["occupied"]]
+        offset = offsets.get(show_id, 0)
+        if offset < len(available):
+            row["suggested_premiere_date"] = available[offset]["date"]
+        if row.get("kind") == "episode":
+            offsets[show_id] = offset + 1
+    first_date = min((g["first_premiere_date"] for g in review_groups if g.get("first_premiere_date")), default="")
+    results = payload.get("results", [])
+    if results:
+        episodes = Episode.objects.filter(show__station=station).in_bulk(
+            [pk for result in results for pk in result.get("episode_ids", [])])
+        for result in results:
+            result["episodes"] = [episodes[pk] for pk in result.get("episode_ids", []) if pk in episodes]
+    context = {"draft": draft, "rows": rows, "shows": shows, "targets": targets,
+        "first_date": first_date, "has_target": any(row["destination"] and row.get("file") for row in rows),
+        "reviewing": draft.state == "draft" and payload.get("step") == "device_review",
         "episodes": Episode.objects.filter(show__station=station, show__archived_at__isnull=True,
             archived_at__isnull=True).select_related("show").order_by("show__title", "title"),
         "error": error or payload.get("status", {}).get("message", ""),
-        "review_groups": review_groups, "results": payload.get("results", []),
+        "review_groups": review_groups, "results": results,
+        "premiere_choices": premiere_choices,
         "draft_context": draft_context,
         "pending_paths_text": "\n".join(payload.get("pending_paths") or []),
         "complete": draft.state == "complete", "browse_url": reverse("browse-path"),

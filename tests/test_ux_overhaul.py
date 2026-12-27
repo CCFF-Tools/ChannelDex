@@ -1,6 +1,7 @@
 from pathlib import Path
 import unittest
-from datetime import datetime, timedelta, timezone as dt_timezone
+from unittest.mock import patch
+from datetime import UTC, datetime, timedelta, timezone as dt_timezone
 
 from django.test import Client, TestCase
 from django.urls import reverse
@@ -122,7 +123,7 @@ class UXOverhaulTests(TestCase):
     expectations = {
       "/library/": "<title>Library · ChannelDex</title>",
       "/day/?date=2026-10-09": "<title>Day plan · ChannelDex</title>",
-      "/week/?date=2026-10-09": "<title>Week plan · ChannelDex</title>",
+      "/week/?date=2026-10-09": "<title>Weekly capacity · ChannelDex</title>",
     }
     for path, title in expectations.items():
       response = Client().get(path)
@@ -292,7 +293,8 @@ class OccurrenceAssetEditTests(TestCase):
     assert not form.is_valid()
     assert "asset" in form.errors
 
-  def test_premiere_correction_clears_old_episode_asset(self):
+  @patch("pubtv.operations.schedule_changes.timezone.now", return_value=datetime(2026, 11, 1, 12, tzinfo=UTC))
+  def test_premiere_correction_clears_old_episode_asset(self, now):
     station = Station.objects.create()
     show = Show.objects.create(station=station, title="Show", code="show")
     old_episode = Episode.objects.create(show=show, title="Old")

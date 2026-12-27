@@ -17,7 +17,7 @@ from .models import (ActivationEvidence, ArtifactRevision, Device, ResearchGate,
 from .automation import (canonical_hash, publication_artifact_blockers,
                          publication_snapshot, restricted_target_blockers,
                          settings_record_snapshot, _keychain_password, invalidate_snapshot)
-from .services import create_upload_snapshot
+from .services import audit, create_upload_snapshot
 from pubtv.ultranexus.bin import BinImage
 from pubtv.ultranexus.command import ControllerCommandTransport, CommandError, LOADSCH_PATH
 from pubtv.ultranexus.delivery import RecoverableFTPAdapter, stage_schedule, promote_staged_schedule
@@ -64,6 +64,8 @@ def _preflight(batch: SchedulePublicationBatch):
         raise ValueError("Target qualification is incomplete: " + ", ".join(missing))
     if not current.host or not current.port or not current.secret_reference:
         raise ValueError("FTP target configuration is incomplete")
+    if not current.command_username or not current.command_secret_reference:
+        raise ValueError("Device activation settings are incomplete")
     return current, artifact
 
 
@@ -84,13 +86,20 @@ def _evidence(operation, status, *, detail=None, actor="owner"):
     )
 
 
-def stage_publication(batch_id: int, *, expected_hash: str, actor="owner",
+def stage_publication(batch_id: int, *, expected_hash: str, expected_approval=None, actor="owner",
                       ftp_factory=StdlibFTPAdapter, secret_resolver=_keychain_password):
     """Capture the current remote BIN and stage a candidate; leave live untouched."""
     with transaction.atomic():
         initial = SchedulePublicationBatch.objects.get(pk=batch_id)
         Device.objects.select_for_update().get(pk=initial.target_id)
         batch = SchedulePublicationBatch.objects.select_for_update().select_related("target").get(pk=batch_id)
+        if expected_approval is not None and expected_approval != batch.approval_2_hash:
+            raise ValueError("The reviewed approval changed before staging")
+        previous = batch.delivery_operations.order_by("-pk").first()
+        if previous and (previous.state not in {"failed", "rolled_back"}
+                         or not batch.approval_2_at or batch.approval_2_at <= previous.updated_at
+                         or not batch.controller_snapshot_id or batch.controller_snapshot.captured_at <= previous.updated_at):
+            raise ValueError("A new device comparison and approval are required after a delivery attempt")
         current, artifact = _preflight(batch)
         if expected_hash.lower() != artifact.content_hash:
             raise ValueError("Candidate hash confirmation does not match")
@@ -257,6 +266,8 @@ def observe_activation(operation_id: int, *, evidence_file: str, actor="owner"):
             raise ValueError("Activation evidence requires a valid ISO-8601 observation time") from exc
         if not timezone.is_aware(observed_at):
             raise ValueError("Activation evidence observation time must include a UTC offset")
+        if observed_at < operation.updated_at.replace(microsecond=0) or observed_at > timezone.now():
+            raise ValueError("Observation time must fall between device acknowledgement and now")
         digest = sha256_file(evidence_file)
         ActivationEvidence.objects.create(
             publication_batch=operation.publication_batch, target=operation.target,
@@ -279,7 +290,7 @@ def observe_activation(operation_id: int, *, evidence_file: str, actor="owner"):
         return operation
 
 
-def rollback_publication(operation_id: int, *, expected_rollback_hash: str, actor="owner",
+def rollback_publication(operation_id: int, *, expected_rollback_hash: str, expected_state=None, actor="owner",
                          ftp_factory=StdlibFTPAdapter, secret_resolver=_keychain_password,
                          socket_factory=socket.create_connection):
     """Operator-confirmed restoration; uncertain results stay ambiguous."""
@@ -287,6 +298,9 @@ def rollback_publication(operation_id: int, *, expected_rollback_hash: str, acto
         operation = ScheduleDeliveryOperation.objects.select_for_update().select_related(
             "publication_batch", "target", "artifact").get(pk=operation_id)
         Device.objects.select_for_update().get(pk=operation.target_id)
+        if ((expected_state is not None and operation.state != expected_state)
+                or ScheduleDeliveryOperation.objects.filter(target=operation.target, pk__gt=operation.pk).exists()):
+            raise ValueError("This recovery action is no longer current for the device")
         current = operation.target.ultranexus_settings.filter(is_current=True).first()
         if not current or operation.state not in {"schedule_transferred", "activation_requested",
                                                   "activation_acknowledged", "activation_observed", "ambiguous"}:
@@ -298,13 +312,24 @@ def rollback_publication(operation_id: int, *, expected_rollback_hash: str, acto
                 expected_rollback_hash.lower() != operation.rollback_hash or
                 sha256_file(operation.rollback_path) != operation.rollback_hash):
             raise ValueError("Known-good rollback hash or artifact changed")
+        previous_state = operation.state
+        previous_updated_at = operation.updated_at
         operation.state = "rollback_started"
         operation.save(update_fields=["state", "updated_at"])
+    write_attempted = False
     try:
         adapter = _ftp(current, ftp_factory=ftp_factory, secret_resolver=secret_resolver)
         if adapter.read_hash(operation.remote_backup_path) != operation.rollback_hash:
             raise ValueError("Remote rollback backup hash changed")
-        adapter.rollback(operation.staging_path, LOADSCH_PATH, operation.remote_backup_path)
+        if previous_state == "ambiguous" and adapter.is_missing(LOADSCH_PATH):
+            # Promotion might have stopped after moving the original aside.
+            write_attempted = True
+            adapter.promote(operation.remote_backup_path, LOADSCH_PATH)
+        else:
+            if adapter.read_hash(LOADSCH_PATH) != operation.artifact.content_hash:
+                raise ValueError("The live schedule differs from the selected delivery")
+            write_attempted = True
+            adapter.rollback(operation.staging_path, LOADSCH_PATH, operation.remote_backup_path)
         if adapter.read_hash(LOADSCH_PATH) != operation.rollback_hash:
             raise ValueError("Restored remote BIN hash mismatch")
         _activate_command(current, secret_resolver=secret_resolver, socket_factory=socket_factory)
@@ -320,6 +345,17 @@ def rollback_publication(operation_id: int, *, expected_rollback_hash: str, acto
         batch.save(update_fields=["status"])
         return operation
     except Exception:
+        if not write_attempted:
+            # A failed read or a different live file is a refused request, not
+            # an uncertain restore. Keep the original acknowledgement time.
+            with transaction.atomic():
+                ScheduleDeliveryOperation.objects.filter(pk=operation.pk, state="rollback_started").update(
+                    state=previous_state, updated_at=previous_updated_at,
+                )
+                audit("rollback_rejected", "ScheduleDeliveryOperation", operation,
+                      "Could not verify the current schedule and recovery copy. No restore attempted.",
+                      actor, station=operation.target.station)
+            raise
         operation.state = "rollback_ambiguous"
         operation.save(update_fields=["state", "updated_at"])
         _evidence(operation, "ambiguous", detail={"phase": "rollback"}, actor=actor)

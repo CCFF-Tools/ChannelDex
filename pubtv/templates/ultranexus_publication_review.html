@@ -1,21 +1,42 @@
+{% load schedule_display %}
 {% for blocker in review.blockers %}<p role="alert">{{ blocker }}</p>{% endfor %}
 {% if review.diff %}
 <section aria-label="Exact schedule review">
-<h4>Controller changes for {{ review.target }}</h4>
-<p>Reconciliation: {{ review.mode }}. Activation: {{ review.activation }}.</p>
-<p>Controller SHA-256: <code>{{ review.captured_hash }}</code><br>Proposed BIN SHA-256: <code>{{ review.proposed_hash }}</code></p>
-<p>Selected air dates and times:</p><ul>{% for item in review.occurrences %}<li>{{ item.occurrence__starts_at }} · occurrence {{ item.occurrence_id }} · revision {{ item.occurrence__revision }}</li>{% endfor %}</ul>
-<p>Controller records use weekday 0 = Sunday and the qualified weekly-seconds clock. The selected air dates above identify the affected calendar period.</p>
-<h5>Additions</h5>{% include "ultranexus_review_records.html" with records=review.diff.adds %}
-<h5>Removals</h5>{% include "ultranexus_review_records.html" with records=review.diff.deletes %}
-<h5>Moved events</h5>{% for change in review.diff.moves %}<p>{{ change.before.title }} ({{ change.before.filename }}): day {{ change.before.day }}, {{ change.before.start }}–{{ change.before.end }} → {{ change.after.title }} ({{ change.after.filename }}): day {{ change.after.day }}, {{ change.after.start }}–{{ change.after.end }}</p>{% empty %}<p>None.</p>{% endfor %}
-<h5>Replacements and other record changes</h5>{% for change in review.diff.changes %}<p>{{ change.before.title }} ({{ change.before.filename }}) → {{ change.after.title }} ({{ change.after.filename }}); day {{ change.after.day }}, {{ change.after.start }}–{{ change.after.end }}. <code>{{ change.before.sha256 }}</code> → <code>{{ change.after.sha256 }}</code></p>{% empty %}<p>None.</p>{% endfor %}
-<details><summary>Retained controller events ({{ review.diff.unchanged|length }})</summary>{% include "ultranexus_review_records.html" with records=review.diff.unchanged %}</details>
-<h5>Proposed virtual-channel Switchbacks</h5><ul>{% for gap in review.switchbacks %}<li>{{ gap.title }} · day {{ gap.day }} · {{ gap.start }}–{{ gap.end }}</li>{% empty %}<li>No explicit Switchbacks in the proposed image.</li>{% endfor %}</ul>
-<h5>Controller resources</h5><p>{{ review.diff.resource_changes.adds|length }} added, {{ review.diff.resource_changes.deletes|length }} removed, {{ review.diff.resource_changes.changed|length }} changed.</p>
-{% include "ultranexus_review_records.html" with records=review.diff.resource_changes.adds %}
-{% include "ultranexus_review_records.html" with records=review.diff.resource_changes.deletes %}
-{% for change in review.diff.resource_changes.changed %}<p>{{ change.before.filename }} → {{ change.after.filename }}; <code>{{ change.before.sha256 }}</code> → <code>{{ change.after.sha256 }}</code></p>{% endfor %}
-<h5>Media readiness</h5><ul>{% for media in review.media %}<li>Asset {{ media.asset_id }} · binding {{ media.binding_id }} · {{ media.verification_basis }} · file hash <code>{{ media.inspection_hash|default:'Not locally verified' }}</code>{% if media.legacy_attestation_hash %} · legacy attestation <code>{{ media.legacy_attestation_hash }}</code>{% endif %}</li>{% empty %}<li>No ready media bindings.</li>{% endfor %}</ul>
+  <h3>Changes on {{ review.target }}</h3>
+  {% if review.mode == 'preserve' %}<p>Other entries on the device will stay in place.</p>{% else %}<p>Reconciliation mode · {{ review.mode }}</p>{% endif %}
+  {% if review.diff.adds %}<h4>Additions</h4>{% include "ultranexus_review_records.html" with records=review.diff.adds %}{% endif %}
+  {% if review.diff.deletes %}<h4>Removals</h4>{% include "ultranexus_review_records.html" with records=review.diff.deletes %}{% endif %}
+  {% if review.diff.moves %}<h4>Moved plays</h4>
+    {% for change in review.diff.moves %}{% include "ultranexus_review_change.html" %}{% endfor %}
+  {% endif %}
+  {% if review.diff.changes %}<h4>Replacements and other changes</h4>
+    {% for change in review.diff.changes %}{% include "ultranexus_review_change.html" %}{% endfor %}
+  {% endif %}
+  {% if not review.diff.adds and not review.diff.deletes and not review.diff.moves and not review.diff.changes %}
+    <p>No scheduled plays would change.</p>
+  {% endif %}
+  {% with resources=review.diff.resource_changes %}
+    {% if resources.adds or resources.deletes or resources.changed %}
+      <h4>Device media</h4>
+      <p>{{ resources.adds|length }} added, {{ resources.deletes|length }} removed, {{ resources.changed|length }} changed.</p>
+      {% if resources.adds %}<h5>Added files</h5>{% include "ultranexus_review_records.html" with records=resources.adds %}{% endif %}
+      {% if resources.deletes %}<h5>Removed files</h5>{% include "ultranexus_review_records.html" with records=resources.deletes %}{% endif %}
+      {% for change in resources.changed %}{% include "ultranexus_review_change.html" %}{% endfor %}
+    {% endif %}
+  {% endwith %}
+  {% if review.diff.unchanged %}<details><summary>Unchanged plays ({{ review.diff.unchanged|length }})</summary>
+    {% include "ultranexus_review_records.html" with records=review.diff.unchanged %}
+  </details>{% endif %}
+  {% if review.switchbacks %}<details><summary>Planned returns to the virtual channel ({{ review.switchbacks|length }})</summary>
+    <ul>{% for gap in review.switchbacks %}<li>{{ gap|device_time }} · {{ gap.title }} · day {{ gap.day }} · {{ gap.start }}–{{ gap.end }}</li>{% endfor %}</ul>
+  </details>{% endif %}
+  <details><summary>Schedule revisions and file verification</summary>
+    <p>Activation · {{ review.activation }}</p>
+    <ul>{% for item in review.occurrences %}<li>{{ item.occurrence__starts_at }} · play {{ item.occurrence_id }} · revision {{ item.occurrence__revision }}</li>{% endfor %}</ul>
+    <p>Device SHA-256 · <code>{{ review.captured_hash }}</code><br>Proposed BIN SHA-256 · <code>{{ review.proposed_hash }}</code></p>
+    <p>Device records count Sunday as day 0 and measure time in seconds on the device’s weekly clock.</p>
+    <h4>Media readiness</h4>
+    <ul>{% for media in review.media %}<li>Asset {{ media.asset_id }} · binding {{ media.binding_id }} · {{ media.verification_basis }} · file hash <code>{{ media.inspection_hash|default:'Not locally verified' }}</code>{% if media.legacy_attestation_hash %} · legacy attestation <code>{{ media.legacy_attestation_hash }}</code>{% endif %}</li>{% empty %}<li>No ready media bindings.</li>{% endfor %}</ul>
+  </details>
 </section>
 {% endif %}

@@ -107,10 +107,12 @@ def occurrences_for_slot(slot: RecurrenceSlot, start_date, end_date):
     return result
 
 
-def active_premiere_slot(show, premiere_date):
+def active_premiere_slot(show, premiere_date, *, slots=None):
+    if slots is None:
+        slots = show.slots.filter(is_premiere=True)
     matches = [
-        slot for slot in show.slots.filter(is_premiere=True)
-        if slot.weekday == premiere_date.weekday()
+        slot for slot in slots
+        if slot.is_premiere and slot.weekday == premiere_date.weekday()
         and (not slot.active_from or slot.active_from <= premiere_date)
         and (not slot.active_until or slot.active_until >= premiere_date)
     ]

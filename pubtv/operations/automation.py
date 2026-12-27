@@ -1299,15 +1299,15 @@ def generate_bin_artifact(batch):
 
 def publication_cycle_provenance_blockers(batch):
     """Reject changed cycle/media contracts, including detached occurrences."""
-    from .schedule_preparation import _assignment_snapshot, _asset_snapshot
+    from .schedule_preparation import _assignment_snapshot, matches_planned_video
     blockers = []
-    for choice in batch.cycle_selections.select_related("assignment__show__station", "asset"):
+    for choice in batch.cycle_selections.select_related("assignment__show__station", "asset", "preparation_item__batch"):
         snapshot = choice.reviewed_snapshot
         if snapshot.get("target_settings") != target_settings_snapshot(batch.target):
             blockers.append("Target settings changed since cycle review")
         if snapshot.get("assignment") != _assignment_snapshot(choice.assignment):
             blockers.append(f"Cycle {choice.assignment_id} changed; review a new schedule plan")
-        if snapshot.get("asset") != _asset_snapshot(choice.asset):
+        if not matches_planned_video(choice):
             blockers.append(f"Cycle {choice.assignment_id} media version changed")
         selected = list(batch.occurrence_selections.filter(
             occurrence_id__in=[entry["id"] for entry in snapshot.get("occurrences", [])]

@@ -62,9 +62,9 @@ def planned_columns(station, selected, occurrences, capacity):
                 continue
             row = {**interval, "kind": "capacity"}
             if row["status"] == "available":
-                row["label"] = "Unplanned time · coverage unknown"
+                row["label"] = "Nothing scheduled"
             elif row["status"] == "reserved":
-                row["label"] = "Reserved · content not assigned"
+                row["label"] = "Show slot · choose an episode"
                 for slot in slots:
                     # ``calendar_capacity`` clips cross-midnight reservations
                     # to the current day.  Check both possible local dates so

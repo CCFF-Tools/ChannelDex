@@ -34,10 +34,16 @@ def premiere_candidates(show, *, start=None, page=1, page_size=12):
         page = 1
     candidates, cursor = [], start
     limit = page * page_size
+    # A date picker can show many shows at once. Reuse prefetched rows and
+    # never query the database for each day in the search window.
+    slots = [slot for slot in show.slots.all() if slot.is_premiere]
+    if not slots:
+        return []
+    assignments = {item.week_start: item for item in show.weekly_assignments.all()}
     while len(candidates) < limit and (cursor - start).days < 370:
-        slot = active_premiere_slot(show, cursor)
+        slot = active_premiere_slot(show, cursor, slots=slots)
         if slot is not None:
-            assignment = WeeklyEpisodeAssignment.objects.filter(show=show, week_start=cursor - timedelta(days=cursor.weekday())).first()
+            assignment = assignments.get(cursor - timedelta(days=cursor.weekday()))
             replaceable = bool(assignment and assignment.is_automatic_carry_forward)
             candidates.append({"date": cursor, "slot": slot, "occupied": bool(assignment) and not replaceable,
                 "replaceable": replaceable, "occupied_by": assignment,

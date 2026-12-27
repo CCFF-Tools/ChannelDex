@@ -65,3 +65,17 @@ or additional vendor capability is authorized by this redesign.
 
 Implementation validation results are recorded with the pull request after the
 checks run; this acceptance document is not a claim that validation has passed.
+
+## Follow-up to the workflow audit
+
+**Accepted** requirements include clearer intake and scheduling choices, availability as the default weekly view, and an understandable path from selection to approval.
+
+**Proposed** presentation and recovery details in this implementation pass include the following changes.
+
+- Use **Add media** and **Review media** as page titles. Explain optional scheduling as the first showing plus the show's configured repeats, with explicit choices from the show's premiere dates.
+- Detect already-catalogued source paths during review and offer an explicit existing-record reuse or corrected-version choice. Do not silently overwrite a media identity or create a second episode for an existing source.
+- Restore **Availability and reserved blocks** as the default weekly view. Keep **Scheduled content** as the alternate view, with **Show slot · choose an episode** and **Nothing scheduled** describing unresolved slots and open time. This supersedes the October 14 proposal to default to planned content.
+- After selecting schedule changes, stay focused on those plays and their destination. Explain what is ready, what is blocked, and the next action. Saving a review must never claim approval or delivery. Existing checks for current device state, exact revisions, generated artifacts, reviewed approval, and explicit activation remain in force.
+- A review opened from a weekly plan starts with that station week. A review opened from a specific play preselects it. The operator can expand the list to all dates.
+- Let operators select a catalog video before preparation begins. Keep the chosen identity and any existing job fixed as verification completes. Bind the resulting evidence to the signed approval review. Older saved reviews retain their original checks.
+- Refuse stale delivery confirmations, observations outside the current attempt, and restores over an unrelated schedule. A rejected check before any remote write keeps the previous delivery status. Uncertain writes still require reconciliation.

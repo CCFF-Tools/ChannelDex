@@ -1,4 +1,4 @@
-from datetime import datetime, time
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -6,6 +6,7 @@ from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from django.test import TestCase as DjangoTestCase
+from django.utils import timezone
 
 from pubtv.operations.active_station import SESSION_KEY
 from pubtv.operations.connected_intake import (
@@ -145,6 +146,29 @@ class ConnectedIntakeRequestTests(DjangoTestCase):
         self.assertEqual(len(draft.payload["rows"]), 1)
         self.assertEqual(MediaIntakeDraft.objects.count(), 1)
 
+    def test_remove_changed_file_keeps_other_edits_and_requires_a_fresh_review(self):
+        first, second = self.source("changed.mp4"), self.source("keep.mp4")
+        draft = self.inspect(f"{first}\n{second}")
+        url = f"/intake/{draft.token}/"
+        first.write_bytes(b"new contents")
+        changes = {"kind_2": "episode", "show_id_2": self.show.pk,
+                   "episode_id_2": "new", "episode_title_2": "Keep my edits"}
+        response = self.resolve(draft, **changes)
+        self.assertContains(response, "Remove it from this draft", status_code=400)
+        draft.refresh_from_db()
+        data = {**changes, "remove_row": "1", "revision": draft.revision}
+        self.assertEqual(self.client.post(url, data).status_code, 302)
+        self.assertEqual(self.client.post(url, data).status_code, 400)
+        draft.refresh_from_db()
+        self.assertEqual(len(draft.payload["rows"]), 1)
+        self.assertEqual(draft.payload["rows"][0]["metadata"]["episode_title"], "Keep my edits")
+        self.assertEqual(self.client.post(url, {"action": "inspect", "revision": draft.revision,
+                                               "paths": str(first)}).status_code, 302)
+        draft.refresh_from_db()
+        self.assertEqual(draft.payload["rows"][1]["file"]["size"], len(b"new contents"))
+        self.assertEqual(self.confirm(draft).status_code, 400)
+        self.assertFalse(MediaAsset.objects.exists())
+
     def test_source_paths_are_saved_before_probe_interruption(self):
         draft, _created = create_draft(station=self.station)
         path = self.source("interrupt.mp4")
@@ -173,14 +197,15 @@ class ConnectedIntakeRequestTests(DjangoTestCase):
         self.assertEqual(row["duplicate_action"], "reuse")
         self.assertEqual(row["encoding_mode"], "already_encoded")
 
-    def test_no_target_saves_catalog_and_exact_premiere_plan(self):
+    @patch("pubtv.operations.premiere_planning.timezone.localdate", return_value=date(2026, 10, 18))
+    def test_no_target_saves_catalog_and_exact_premiere_plan(self, localdate):
         draft = self.inspect()
         response = self.resolve(draft, plan_1="on", premiere_date_1="2026-10-19")
         self.assertEqual(response.status_code, 302)
         draft.refresh_from_db()
         review = self.client.get(f"/intake/{draft.token}/")
         self.assertContains(review, "2026-10-19 at 07:00")
-        self.assertContains(review, "Preparation blocked")
+        self.assertContains(review, "No preparation or transfer will start")
         response = self.confirm(draft)
         self.assertEqual(response.status_code, 302)
         self.assertEqual(Episode.objects.get().title, "Morning One")
@@ -248,8 +273,12 @@ class ConnectedIntakeRequestTests(DjangoTestCase):
                                         kind="source", version="v1", local_path=str(path))
         future = Occurrence.objects.create(station=self.station, show=self.show, episode=episode,
             item_type="episode", label=self.show.title,
-            starts_at=datetime(2026, 11, 2, 7, tzinfo=ZoneInfo("America/Detroit")), planned_duration_seconds=1800)
+            starts_at=timezone.localtime().replace(microsecond=0) + timedelta(days=7), planned_duration_seconds=1800)
         draft = self.inspect(path)
+        matched = draft.payload["rows"][0]
+        self.assertEqual(matched["metadata"]["show_id"], self.show.pk)
+        self.assertEqual(matched["metadata"]["episode_id"], episode.pk)
+        self.assertEqual(matched["matched_media"]["asset_id"], old.pk)
         response = self.resolve(draft, episode_id_1=episode.pk, episode_title_1=episode.title)
         self.assertEqual(response.status_code, 400)
         draft.refresh_from_db()
@@ -276,13 +305,117 @@ class ConnectedIntakeRequestTests(DjangoTestCase):
         MediaAsset.objects.create(station=self.station, episode=episode, file_name=path.name,
                                   kind="source", version="v1", local_path=str(path))
         draft = self.inspect(path)
-        blank = self.resolve(draft, episode_id_1="")
-        self.assertEqual(blank.status_code, 400)
-        draft.refresh_from_db()
-        repeated_as_new = self.resolve(draft, episode_id_1="new")
+        review = self.client.get(f"/intake/{draft.token}/")
+        self.assertContains(review, "Existing media found")
+        self.assertContains(review, "Morning · Known episode · v1")
+        self.assertContains(review, 'name="duplicate_action_1" required value="reuse"')
+        self.assertContains(review, 'name="duplicate_action_1" required value="new_version"')
+        self.assertNotContains(review, 'name="episode_number_1"')
+        self.assertNotContains(review, 'Create a new episode')
+        repeated_as_new = self.resolve(draft, episode_id_1="new", episode_title_1="Accidental duplicate")
         self.assertEqual(repeated_as_new.status_code, 400)
-        self.assertContains(repeated_as_new, "already catalogued for Known episode", status_code=400)
+        self.assertContains(repeated_as_new, "Choose that detected episode", status_code=400)
         self.assertEqual(Episode.objects.count(), 1)
+
+        draft.refresh_from_db()
+        reuse = self.resolve(draft, episode_id_1=episode.pk, episode_title_1=episode.title,
+                             duplicate_action_1="reuse")
+        self.assertEqual(reuse.status_code, 302)
+        draft.refresh_from_db()
+        self.assertEqual(self.confirm(draft).status_code, 302)
+        self.assertEqual(Episode.objects.count(), 1)
+        self.assertEqual(MediaAsset.objects.count(), 1)
+        draft.refresh_from_db()
+        self.assertEqual(draft.payload["results"][0]["republication_occurrence_ids"], [])
+        complete = self.client.get(f"/intake/{draft.token}/")
+        self.assertContains(complete, "Existing media reused")
+        self.assertNotContains(complete, "Replacement follow-up")
+        self.assertContains(complete, "Add more media")
+
+    @patch("pubtv.operations.premiere_planning.timezone.localdate", return_value=date(2026, 10, 18))
+    def test_premiere_choices_follow_show_slots_and_recover_from_occupied_cycle(self, localdate):
+        occupied_episode = Episode.objects.create(show=self.show, title="Already planned")
+        WeeklyEpisodeAssignment.objects.create(show=self.show, week_start=date(2026, 10, 19),
+            premiere_date=date(2026, 10, 19), episode=occupied_episode, selection_type="premiere")
+        draft = self.inspect(self.source("candidate-choice.mp4"))
+        payload = draft.payload
+        payload["rows"][0]["metadata"]["show_id"] = self.show.pk
+        draft.save(update_fields=["payload"])
+        page = self.client.get(f"/intake/{draft.token}/")
+        self.assertContains(page, 'value="2026-10-19" disabled')
+        self.assertContains(page, "Monday, October 19, 2026 at 7:00 AM · Already assigned")
+        self.assertContains(page, "Monday, October 26, 2026 at 7:00 AM · Available")
+        self.assertContains(page, "repeat slots until the next premiere")
+        self.assertNotContains(page, 'name="duplicate_action_1"')
+        self.assertEqual(self.resolve(draft, plan_1="on", premiere_date_1="2026-10-19").status_code, 400)
+        draft.refresh_from_db()
+        invalid = self.resolve(draft, plan_1="on", premiere_date_1="2026-10-20")
+        self.assertContains(invalid, "Choose a date shown", status_code=400)
+        self.assertContains(invalid, f'value="{self.show.pk}" selected', status_code=400)
+        draft.refresh_from_db()
+
+        response = self.resolve(draft, plan_1="on", premiere_date_1="2026-10-26")
+        self.assertEqual(response.status_code, 302)
+        draft.refresh_from_db()
+        self.assertEqual(self.confirm(draft).status_code, 302)
+        self.assertEqual(Episode.objects.exclude(pk=occupied_episode.pk).count(), 1)
+        self.assertEqual(MediaAsset.objects.count(), 1)
+        self.assertEqual(WeeklyEpisodeAssignment.objects.filter(premiere_date="2026-10-26").count(), 1)
+
+    @patch("pubtv.operations.premiere_planning.timezone.localdate", return_value=date(2026, 10, 18))
+    def test_catalog_only_plan_rechecks_reviewed_showing_times(self, localdate):
+        draft = self.inspect()
+        self.assertEqual(self.resolve(draft, plan_1="on", premiere_date_1="2026-10-19").status_code, 302)
+        draft.refresh_from_db()
+        self.slot.start_time = time(8)
+        self.slot.save()
+        self.assertContains(self.confirm(draft), "schedule changed", status_code=400)
+        self.assertFalse(WeeklyEpisodeAssignment.objects.exists())
+        self.assertFalse(MediaAsset.objects.exists())
+
+    def test_reusable_match_can_be_reused_without_episode_fields(self):
+        path = self.source("ID.mp4")
+        original = MediaAsset.objects.create(station=self.station, file_name="Station ID",
+            kind="encoded", version="v1", local_path=str(path))
+        draft = self.inspect(path)
+        review = self.client.get(f"/intake/{draft.token}/")
+        self.assertNotContains(review, "data-episode-select")
+        self.assertContains(review, "Station ID · v1")
+        saved = self.resolve(draft, kind_1="reusable", asset_name_1="Station ID",
+                             duplicate_action_1="reuse")
+        self.assertEqual(saved.status_code, 302)
+        draft.refresh_from_db()
+        self.assertEqual(self.confirm(draft).status_code, 302)
+        self.assertEqual(MediaAsset.objects.get().pk, original.pk)
+        self.assertFalse(Episode.objects.exists())
+
+    def test_corrected_reusable_file_keeps_the_previous_version(self):
+        path = self.source("ID.mp4")
+        original = MediaAsset.objects.create(station=self.station, file_name="Station ID",
+            kind="encoded", version="v1", local_path=str(path))
+        draft = self.inspect(path)
+        self.assertEqual(self.resolve(draft, kind_1="reusable", asset_name_1="Station ID",
+                                     duplicate_action_1="new_version").status_code, 302)
+        draft.refresh_from_db()
+        self.assertEqual(self.confirm(draft).status_code, 302)
+        original.refresh_from_db()
+        self.assertEqual(original.version, "v1")
+        self.assertEqual(MediaAsset.objects.exclude(pk=original.pk).get().version, "v2")
+
+    def test_show_without_premiere_slot_has_clear_recovery(self):
+        no_slot_show = Show.objects.create(station=self.station, title="No slot", code="no-slot",
+                                           slot_duration_seconds=1800)
+        draft = self.inspect(self.source("no-slot.mp4"))
+        payload = draft.payload
+        payload["rows"][0]["metadata"]["show_id"] = no_slot_show.pk
+        draft.payload = payload
+        draft.save(update_fields=["payload", "updated_at"])
+        page = self.client.get(f"/intake/{draft.token}/")
+        self.assertContains(page, "No premiere dates configured")
+        response = self.resolve(draft, show_id_1=no_slot_show.pk, plan_1="on",
+                                premiere_date_1="2026-10-20")
+        self.assertEqual(response.status_code, 400)
+        self.assertContains(response, "has no active premiere dates", status_code=400)
 
     def test_stale_confirmation_and_cross_station_resume_are_rejected(self):
         draft = self.inspect(); self.assertEqual(self.resolve(draft).status_code, 302)
@@ -328,7 +461,8 @@ class ConnectedIntakeRequestTests(DjangoTestCase):
             planned_duration_seconds=1800)
         response = self.client.get(f"/occurrences/{occurrence.pk}/")
         self.assertContains(response, f"/intake/?show={self.show.pk}&amp;episode={episode.pk}")
-        self.assertContains(response, "Review publication")
+        self.assertContains(response, "Review schedule change")
+        self.assertContains(response, f"&amp;play={occurrence.pk}")
         self.assertContains(response, "Change play")
         self.assertContains(response, "Open episode")
         self.assertContains(response, "Administration: manual evidence and historical records")

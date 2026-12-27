@@ -53,3 +53,35 @@ label{font-family:'IBM Plex Sans',system-ui,sans-serif}
 @media(max-width:560px){.filter-grid,.media-filter-grid,.action-list .list-card{grid-template-columns:1fr}.form-actions{flex-wrap:wrap}.facts{grid-template-columns:1fr}.facts dd{margin-bottom:.7rem}}
 
 #media-intake-form{max-width:48rem}#media-intake-form label{display:flex;flex-direction:column;gap:.3rem}#media-intake-form input:not([type=radio]),#media-intake-form select{width:100%;max-width:none;min-width:0}#media-intake-form fieldset:first-of-type label{flex-direction:row;align-items:center}#media-intake-form fieldset{min-width:0}#media-intake-form .duration-fields{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:.7rem}#media-intake-form .duration-fields legend,#media-intake-form .duration-fields .helptext{grid-column:1/-1}
+
+/* Keep seven day columns readable in narrower desktop windows. */
+.week-scroll{overflow-x:auto}
+@media(min-width:781px){.week-grid{min-width:67.5rem}}
+
+/* Place captions above controls so label length never moves a field sideways. */
+.media-editor,.schedule-review,#connected-intake-form{max-width:52rem;overflow-wrap:anywhere}
+.media-editor fieldset,.schedule-review fieldset{min-inline-size:0;margin-inline:0}
+.media-editor legend,.play-picker legend{font-size:1.15rem;font-weight:650}
+.media-editor label:not(.media-option),#connected-intake-form label,.schedule-review .stacked-form>label{display:grid;align-content:end;gap:.3rem;min-width:0;margin:0 0 .85rem}
+.media-editor :is(select,input:not([type=checkbox],[type=radio]),textarea),#connected-intake-form textarea{max-width:100%;min-width:0;font-weight:400}
+.media-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:end;gap:0 1rem}
+.media-option{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:start;column-gap:.55rem;cursor:pointer;margin:.55rem 0}
+.media-option input[type=checkbox],.media-option input[type=radio]{margin:.28rem 0 0;accent-color:var(--brand);width:1rem;height:1rem}
+.media-option span{grid-column:2;font-weight:400;color:var(--muted)}
+.media-editor .helptext,.schedule-review .helptext{font-size:.94rem;color:var(--muted);margin:.35rem 0 .8rem}
+.media-editor summary,.schedule-review summary{font-weight:600;color:var(--brand);cursor:pointer}
+.match-notice,.review-step{padding:.85rem 1rem;margin:0 0 1rem;border-left:4px solid var(--brand);background:var(--soft-blue);border-radius:.3rem}
+.match-notice p,.review-step p{margin:.25rem 0 .75rem}
+.schedule-choice{border-block:1px solid var(--line);padding:.3rem 0;margin:0 0 1rem}
+.play-picker{margin-top:1rem;border:1px solid var(--line);border-radius:.4rem}
+.play-list{max-height:21rem;overflow:auto}
+.play-list label{padding:.5rem;margin:0;font-weight:400}
+.play-list label:has(:checked){background:var(--soft-blue);font-weight:600}
+.schedule-review .list-card h2,.media-editor article h2{margin-top:0;font-size:1.35rem}
+.schedule-review .stacked-form{max-width:none}
+.schedule-review .review-step form{margin:0}
+.schedule-review .review-step details{margin-bottom:.7rem}
+.media-editor button:disabled{opacity:.65;cursor:default}
+.media-filter-grid :is(input,select,button){height:2.75rem}
+.calendar-filter:has(#week-view){align-items:center}
+@media(max-width:42rem){.media-fields{grid-template-columns:minmax(0,1fr)}}

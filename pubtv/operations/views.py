@@ -19,7 +19,7 @@ from django import forms as django_forms
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
 from .forms import OccurrenceForm, StationForm, CarryForwardSettingsForm, DeviceForm, ShowForm, ShowSlotDurationForm, EpisodeForm, ProducerForm, EpisodeMilestoneForm, AssetForm, DeliveryForm, SlotForm, AssignmentForm, AssetPreparationForm, AssetTargetTransferForm, ProgrammingForm, UploadForm, AiringForm, AutomationPreparationForm, AutomationPublicationForm, UltraNexusSettingsForm
-from .models import Episode, EpisodeWorkflowMilestone, Occurrence, Show, Station, Device, Producer, MediaAsset, Delivery, RecurrenceSlot, WeeklyEpisodeAssignment, Preparation, AssetPreparation, AssetTargetTransfer, OccurrenceProgramming, UploadedOccurrenceCoverage, UploadedScheduleRevision, AiringEvidence, AuditEvent, UltraNexusTargetSettings, PreparationBatch, PreparationBatchItem, PreparationJob, SchedulePublicationBatch, ScheduleDeliveryOperation, OccurrenceRevisionSelection, ResearchGate, TransferAttempt, PublicationJob, GuidedEpisodeDelivery
+from .models import Episode, EpisodeWorkflowMilestone, Occurrence, Show, Station, Device, Producer, MediaAsset, Delivery, RecurrenceSlot, WeeklyEpisodeAssignment, Preparation, AssetPreparation, AssetTargetTransfer, OccurrenceProgramming, UploadedOccurrenceCoverage, UploadedScheduleRevision, AiringEvidence, AuditEvent, UltraNexusTargetSettings, PreparationBatch, PreparationBatchItem, PreparationJob, SchedulePublicationBatch, ScheduleDeliveryOperation, OccurrenceRevisionSelection, ResearchGate, TransferAttempt, PublicationJob
 from .media_queue import begin_relink_review, confirm_relink_review, relink_review_result, effective_preparation_status
 from .models import MediaRelinkReview
 from .services import schedule_alerts, audit, materialize_assignment, ensure_carry_forward_week, next_premiere_date, suggested_pending_episode, confirm_preparation_fact, create_upload_snapshot, revise_airing, sign_upload_preview, load_upload_preview, commit_upload_preview, preparation_readiness, calendar_capacity, pending_episode_reason, pending_episode_sort_key
@@ -31,9 +31,8 @@ from .schedule_changes import (
     payload_requires_republication,
 )
 from .episode_schedule import project_episode_schedule
-from .automation import approve_snapshot, canonical_hash, invalidate_snapshot, preparation_batch_snapshot, publication_snapshot, preview_schedule, approve_preparation_batch, schedule_ready_binding, generate_nmg_artifact, generate_bin_artifact, publication_artifact_blockers
+from .automation import approve_snapshot, canonical_hash, invalidate_snapshot, preparation_batch_snapshot, publication_snapshot, preview_schedule, approve_preparation_batch, schedule_ready_binding, generate_nmg_artifact, publication_artifact_blockers
 from .publication_delivery import stage_publication, activate_publication, observe_activation, rollback_publication
-from .guided_delivery import record_guided_delivery, record_guided_observation, record_guided_rollback
 from .publication_review import capture_controller_snapshot, publication_review, validate_review_token, cancel_publication
 from .schedule_preparation import schedule_prepare
 from pubtv.ultranexus.exceptions import UltraNexusError, CapabilityError
@@ -601,91 +600,323 @@ def _browse_path(request):
     return JsonResponse({"path": "", "paths": [], "available": True, "cancelled": False, "resolved": False, "error": "The selected application executable could not be resolved."})
 
 
-def _automation_context(request, *, form_p=None, form_s=None, message=""):
+def _automation_context(request, *, form_p=None, form_s=None):
     station = resolve_active_station(request)
-    target_id = request.GET.get("target") or request.POST.get("target")
-    if target_id and not str(target_id).isdigit():
-        target_id = None
-    target = Device.objects.filter(pk=target_id, station=station).first() if target_id else Device.objects.filter(station=station).order_by("name").first()
-    gates = list(ResearchGate.objects.filter(target=target).order_by("key")) if target else []
-    preview = None
-    if target:
-        selected = list(Occurrence.objects.filter(station=station, status="planned").select_related("show", "episode", "asset").order_by("starts_at"))
-        preview = preview_schedule(selected, target=target)
-    current_settings = UltraNexusTargetSettings.objects.filter(target=target, is_current=True).first() if target else None
-    settings_initial = None
-    if current_settings:
-        settings_initial = {
-            "host": current_settings.host,
-            "port": current_settings.port,
-            "media_directory": current_settings.media_directory,
-            "schedule_path": current_settings.schedule_path,
-            "secret_reference": current_settings.secret_reference,
-            "reconciliation_mode": current_settings.reconciliation_mode,
-            "base_nmg_path": current_settings.base_nmg_path,
-            "base_nmg_hash": current_settings.base_nmg_hash,
-            "base_bin_path": current_settings.base_bin_path,
-            "base_bin_hash": current_settings.base_bin_hash,
-            "command_port": current_settings.command_port,
-            "command_username": current_settings.command_username,
-            "command_secret_reference": current_settings.command_secret_reference,
-            "controller_family": current_settings.controller_family,
-            "firmware_version": current_settings.firmware_version,
-            "output_number": current_settings.output_number,
-            "media_profile": current_settings.media_profile,
-            "profile_identity_hash": current_settings.profile_identity_hash,
-            "ame_preset_sha256": current_settings.ame_preset_sha256,
-            "ffmpeg_profile_sha256": current_settings.ffmpeg_profile_sha256,
-            "nmg_template_sha256": current_settings.nmg_template_sha256,
-            "bin_template_sha256": current_settings.bin_template_sha256,
-            "qualification_status": current_settings.qualification_status,
-            "qualification_evidence_hash": current_settings.qualification_evidence_hash,
-            "bin_resource_template_reference": current_settings.settings.get("bin_resource_template_reference"),
-            "bin_schedule_template_slot": current_settings.settings.get("bin_schedule_template_slot"),
-            "ftp_username": current_settings.settings.get("ftp_username", ""),
-            "ame_executable": current_settings.settings.get("ame_executable", ""),
-            "ame_preset": current_settings.settings.get("ame_preset", ""),
-            "ffmpeg_executable": current_settings.settings.get("ffmpeg_executable", ""),
-            "ffmpeg_build_sha256": current_settings.settings.get("ffmpeg_build_sha256", ""),
-            "ffmpeg_qualification_manifest": current_settings.settings.get("ffmpeg_qualification_manifest", ""),
-            "ffmpeg_qualification_sha256": current_settings.settings.get("ffmpeg_qualification_sha256", ""),
-            "nmg_resource_template_reference": current_settings.settings.get("nmg_resource_template_reference"),
-            "nmg_schedule_template_base": current_settings.settings.get("nmg_schedule_template_base"),
-            "capability_flags": ",".join(current_settings.capability_flags or []),
-        }
-    publication_batches = list(SchedulePublicationBatch.objects.filter(target__station=station).select_related("target").prefetch_related(
-        "occurrence_selections__occurrence", "artifact_revisions", "delivery_operations"
-    ).order_by("-created_at")[:12])
+    from .automation import (
+        SCHEDULE_RESEARCH_GATES,
+        publication_cycle_provenance_blockers,
+        restricted_target_blockers,
+        settings_record_snapshot,
+    )
+    from .publication_delivery import DELIVERY_GATES
+    from .publication_workspace import build_publication_workspace, review_issues, station_zone
     from .schedule_preparation import publication_readiness
+
+    def safe_pk(value):
+        if value and len(value) <= 19 and value.isascii() and value.isdecimal():
+            number = int(value)
+            if 0 < number <= (1 << 63) - 1:
+                return number
+        return None
+
+    publication_queryset = SchedulePublicationBatch.objects.filter(target__station=station).select_related(
+        "target", "controller_snapshot", "guided_delivery"
+    ).prefetch_related(
+        "occurrence_selections__occurrence__asset", "artifact_revisions", "delivery_operations__artifact", "jobs"
+    ).order_by("-created_at")
+    focused_batch_id = safe_pk(request.GET.get("batch"))
+    focused_batch = publication_queryset.filter(pk=focused_batch_id).first() if focused_batch_id else None
+    targets = Device.objects.filter(station=station).order_by("name")
+    target_id = safe_pk(request.GET.get("target") or request.POST.get("target"))
+    target = focused_batch.target if focused_batch else targets.filter(pk=target_id).first() if target_id else targets.first()
+    gates = list(ResearchGate.objects.filter(target=target).order_by("key")) if target else []
+    current_settings = UltraNexusTargetSettings.objects.filter(target=target, is_current=True).first() if target else None
+    selected_week = None
+    if not focused_batch and station and request.GET.get("date"):
+        try:
+            day = date.fromisoformat(request.GET["date"])
+            selected_week = day - timedelta(days=day.weekday())
+            following_week = selected_week + timedelta(days=7)
+        except (ValueError, OverflowError):
+            selected_week = None
+
+    def focused_progress(batch, card):
+        operation = card["operation"]
+        state = operation.state if operation else None
+        if batch.status == "cancelled" or state == "cancelled":
+            return "cancelled", "This schedule review was cancelled."
+        if state == "activation_observed":
+            return "done", "Independent device confirmation is recorded. No further action is required."
+        if state in {"prepared", "promotion_started", "schedule_transferred", "activation_requested"}:
+            return "troubleshoot", "A device operation started. Check its status before trying another action."
+        if state in {"ambiguous", "rollback_started", "rollback_ambiguous"}:
+            return "troubleshoot", "The device state is uncertain. Check the recovery details before continuing."
+        if state == "activation_acknowledged":
+            return "observe", "Record independent confirmation that the device activated the staged schedule."
+
+        def unavailable(message, blockers=()):
+            card["blockers"] = list(blockers)
+            if state == "staged":
+                return "troubleshoot", "The staged review can no longer be verified. Check the delivery details before continuing."
+            return "settings", message
+
+        selections = card["selected_plays"]
+        if not selections:
+            if state == "staged":
+                return "troubleshoot", "Check the staged delivery before changing the selected plays."
+            return "review_again", "Choose the planned plays you want to review."
+        if any(s.occurrence_revision != s.occurrence.revision or s.occurrence.station_id != station.pk for s in selections):
+            if state == "staged":
+                return "troubleshoot", "Selected plays changed after staging. Check the delivery details."
+            return "review_again", "The selected plays changed. Start a new review from the current plan."
+        if batch.workflow_mode != "selected_changes" or batch.reconciliation_mode != "preserve" or batch.requested_activation_at:
+            return "review_again", "Start a review for selected changes with attended activation."
+        if not card["readiness"]["ready"]:
+            if state == "staged":
+                return "troubleshoot", "Media preparation changed after staging. Check the delivery details."
+            return "blocked", "Finish preparing the listed media before continuing."
+        if publication_cycle_provenance_blockers(batch):
+            if state == "staged":
+                return "troubleshoot", "The cycle or device settings changed after staging. Check the delivery details."
+            return "review_again", "The cycle, media, or device settings changed. Review the current plan again."
+        preview_result = preview_schedule(
+            [s.occurrence for s in selections if s.operation != "delete"], target=batch.target, research_passed=True,
+        )
+        if preview_result["blockers"]:
+            if state == "staged":
+                card["blockers"] = preview_result["blockers"]
+                return "troubleshoot", "The selected plays no longer pass the checks for this staged delivery."
+            card["issues"], card["blockers"] = review_issues(
+                preview_result, target=batch.target, configured=current_settings is not None,
+            )
+            return "blocked", "Resolve these issues before approval."
+
+        target_blockers = [
+            blocker for blocker in restricted_target_blockers(current_settings)
+            if "base_bin_hash" not in blocker and "base_nmg_hash" not in blocker
+        ]
+        if current_settings is None or target_blockers:
+            return unavailable("Finish the playback device setup before continuing.", target_blockers)
+        if not all((current_settings.host, current_settings.port, current_settings.secret_reference)):
+            return unavailable("Finish the playback device connection settings before continuing.")
+        if any(job.kind in {"prepare_publication", "generate_nmg", "generate_bin"}
+               and job.status in {"queued", "running"} for job in batch.jobs.all()):
+            return "refresh", "File preparation is in progress. Refresh this review to check its status."
+
+        nmg_artifact = card["nmg_artifact"]
+        bin_artifact = card["bin_artifact"]
+        try:
+            file_blockers = publication_artifact_blockers(batch) if nmg_artifact or bin_artifact else []
+        except (OSError, ValueError):
+            return unavailable("The local review files could not be verified. Check the playback device setup.")
+        nmg_blocked = any(blocker.startswith("NMG ") for blocker in file_blockers)
+        if not nmg_artifact or nmg_blocked:
+            if state == "staged":
+                return "troubleshoot", "The schedule file changed after staging. Check the delivery details."
+            nmg_settings_blockers = restricted_target_blockers(current_settings)
+            if (nmg_settings_blockers or not Path(current_settings.base_nmg_path).is_file()
+                    or not current_settings.settings.get("nmg_resource_template_reference")
+                    or current_settings.settings.get("nmg_schedule_template_base") is None):
+                return unavailable("Set up the qualified schedule template before generating the schedule file.", nmg_settings_blockers)
+            if any(selection.operation != "add" for selection in selections):
+                base = _file_evidence(current_settings.base_bin_path, current_settings.base_bin_hash)
+                if not current_settings.base_bin_hash or not base["readable"] or base["stale"]:
+                    return unavailable("Restore the verified device schedule file before editing or removing existing plays.")
+            if nmg_blocked:
+                return "nmg", "The saved schedule file has changed or is unavailable. Generate it again."
+            return "nmg", "Generate the reviewed schedule file."
+
+        snapshot = batch.controller_snapshot
+        settings_snapshot = settings_record_snapshot(current_settings)
+        captured_hash = snapshot.payload.get("captured_sha256") if snapshot else None
+        snapshot_file = _file_evidence(snapshot.source_reference, captured_hash) if snapshot else {}
+        snapshot_payload = dict(snapshot.payload) if snapshot else {}
+        snapshot_payload.pop("snapshot_hash", None)
+        valid_snapshot = (
+            snapshot and snapshot.target_id == batch.target_id
+            and snapshot.snapshot_hash == batch.controller_snapshot_hash == canonical_hash(snapshot_payload)
+            and snapshot.payload.get("captured_manifest") and captured_hash
+            and snapshot.payload.get("captured_settings_hash") == canonical_hash(settings_snapshot)
+            and snapshot_file.get("readable") and not snapshot_file.get("stale")
+        )
+        if state in {"failed", "rolled_back"} and (not snapshot or snapshot.captured_at <= operation.updated_at):
+            message = ("The previous delivery failed." if state == "failed" else "The known-good schedule was restored.")
+            return "pull", message + " Compare with the current device schedule before continuing."
+        if not valid_snapshot:
+            if state == "staged":
+                return "troubleshoot", "The device comparison changed after staging. Check the delivery details."
+            return "pull", "Compare with the current device schedule." if not snapshot else "The saved device comparison is out of date or unavailable. Compare again."
+
+        if bin_artifact and not file_blockers:
+            try:
+                review = publication_review(batch)
+            except (OSError, ValueError, UltraNexusError):
+                review = {}
+            if review.get("review_token") and not review.get("blockers"):
+                card["publication_review"] = review
+            elif "Controller capture manifest does not match its bytes" in review.get("blockers", ()):
+                if state == "staged":
+                    return "troubleshoot", "The device comparison can no longer be verified. Check the delivery details."
+                return "pull", "The saved device comparison could not be verified. Compare again."
+            elif "Proposed NMG could not be read and verified" in review.get("blockers", ()):
+                if state == "staged":
+                    return "troubleshoot", "The staged schedule file can no longer be read. Check the delivery details."
+                return "nmg", "The saved schedule file can no longer be read. Generate it again."
+        review = card["publication_review"]
+        if not review:
+            if state == "staged":
+                return "troubleshoot", "The exact changes no longer match the staged delivery. Check the delivery details."
+            if (current_settings.settings.get("bin_resource_template_reference") is None
+                    or current_settings.settings.get("bin_schedule_template_slot") is None):
+                return unavailable("Set up the qualified delivery file template before continuing.")
+            latest_bin_job = max((job for job in batch.jobs.all() if job.kind == "generate_bin"),
+                                 key=lambda job: job.pk, default=None)
+            if latest_bin_job and latest_bin_job.status == "failed":
+                return "bin", "Delivery file generation failed. Try generating it again."
+            if bin_artifact:
+                return "bin", "The delivery file needs to be refreshed. Generate it again before approval."
+            return "bin", "Generate the delivery file to see the exact changes before approving."
+
+        passed_gates = {gate.key for gate in gates if gate.status == "passed"}
+        if SCHEDULE_RESEARCH_GATES - passed_gates:
+            return unavailable("Finish qualifying the playback device before approval.")
+        approved = (
+            batch.approval_2_status == "approved"
+            and batch.approval_2_hash == canonical_hash(batch.approval_2_snapshot)
+            and publication_snapshot(batch) == batch.approval_2_snapshot
+            and review.get("review_hash") == batch.approval_2_snapshot.get("review_hash")
+        )
+        if state == "staged":
+            rollback_file = _file_evidence(operation.rollback_path, operation.rollback_hash)
+            if (not approved or operation.artifact_id != bin_artifact.pk or operation.approval_hash != batch.approval_2_hash
+                    or not operation.staging_path or not operation.rollback_hash or operation.rollback_hash != operation.base_hash
+                    or not rollback_file["readable"] or rollback_file["stale"]):
+                return "troubleshoot", "The staged schedule or its recovery file changed. Check the delivery details."
+        if approved:
+            if not current_settings.command_username or not current_settings.command_secret_reference:
+                return unavailable("Set up device activation before staging the schedule.")
+            required_gates = set(DELIVERY_GATES)
+            if bin_artifact.manifest.get("introduced_resource_references"):
+                required_gates.add("resource_registration")
+            if required_gates - passed_gates:
+                return unavailable("Finish qualifying the playback device before delivery.")
+            if state == "staged":
+                return "activate", "Activate the reviewed schedule on the selected device."
+            if ScheduleDeliveryOperation.objects.filter(target=batch.target, state__in=ScheduleDeliveryOperation.ACTIVE).exists():
+                return "blocked", "Resolve the other delivery in progress on this device before staging."
+            return "stage", "Stage the approved delivery file and retain the current device schedule for recovery."
+        return "approve", "Review the exact changes and approve them when they look right."
+
+    publication_batches = [focused_batch] if focused_batch else list(
+        publication_queryset.prefetch_related(None).prefetch_related("occurrence_selections__occurrence")
+    )
     publication_cards = []
     for batch in publication_batches:
-        bins = [item for item in batch.artifact_revisions.all() if item.artifact_type == "bin"]
-        operations = list(batch.delivery_operations.all())
-        operation = max(operations, key=lambda item: item.pk) if operations else None
-        review = publication_review(batch)
-        publication_cards.append({"batch": batch, "readiness": publication_readiness(batch), "publication_review": review,
-                                  "bin_artifact": max(bins, key=lambda item: item.revision) if bins else None,
-                                  "operation": operation,
-                                  "can_rollback": bool(operation and operation.remote_backup_path and operation.state in {
-                                      "schedule_transferred", "activation_requested", "activation_acknowledged",
-                                      "activation_observed", "ambiguous",
-                                  })})
-    from .publication_workspace import build_publication_workspace
-    workspace = build_publication_workspace(station=station, device=target)
-    return {"station": station, "targets": Device.objects.filter(station=station).order_by("name"), "target": target,
-            "publication_workspace": workspace,
-            "research_gates": gates, "preparation_batches": PreparationBatch.objects.filter(target__station=station).select_related("target").prefetch_related("items__asset").order_by("-created_at")[:12],
-            "publication_batches": publication_batches, "publication_cards": publication_cards,
-            "preparation_form": form_p or AutomationPreparationForm(station=station), "publication_form": form_s or AutomationPublicationForm(station=station),
-            "settings_form": UltraNexusSettingsForm(initial=settings_initial),
-            "schedule_preview": preview, "automation_message": message}
+        selections = sorted(batch.occurrence_selections.all(), key=lambda s: (s.occurrence.starts_at, s.pk))
+        if not focused_batch:
+            publication_cards.append({
+                "batch": batch, "selected_plays": selections, "next_action_code": "open_review",
+                "next_action": "Open this saved schedule review.",
+            })
+            continue
+        artifacts = {item.artifact_type: item for item in sorted(batch.artifact_revisions.all(), key=lambda item: item.revision)}
+        operation = max(batch.delivery_operations.all(), key=lambda item: item.pk, default=None)
+        card = {
+            "batch": batch,
+            "readiness": publication_readiness(batch),
+            "device_configured": current_settings is not None,
+            "publication_review": {},
+            "selected_plays": selections,
+            "bin_artifact": artifacts.get("bin"),
+            "nmg_artifact": artifacts.get("nmg"),
+            "operation": operation,
+            "blockers": [],
+            "auto_pull_on_generation": bool(Station.objects.order_by("pk").values_list("auto_pull_controller_schedule", flat=True).first()) if focused_batch else False,
+            "can_rollback": False,
+        }
+        if focused_batch and not getattr(focused_batch, "guided_delivery", None):
+            card["next_action_code"], card["next_action"] = focused_progress(batch, card)
+            if (operation and operation.remote_backup_path and operation.rollback_path and operation.rollback_hash
+                    and not ScheduleDeliveryOperation.objects.filter(target=batch.target, pk__gt=operation.pk).exists()
+                    and operation.state in {"schedule_transferred", "activation_requested", "activation_acknowledged",
+                                            "activation_observed", "ambiguous"}
+                    and current_settings and settings_record_snapshot(current_settings) == batch.approval_2_snapshot.get("target_settings")):
+                rollback_file = _file_evidence(operation.rollback_path, operation.rollback_hash)
+                card["can_rollback"] = rollback_file["readable"] and not rollback_file["stale"]
+        else:
+            card["next_action_code"] = "open_review"
+            card["next_action"] = "Open this saved schedule review."
+        publication_cards.append(card)
+
+    dates = [selected_week + timedelta(days=i) for i in range(7)] if selected_week else None
+    workspace = None if focused_batch else build_publication_workspace(
+        station=station, device=target, selected_dates=dates, include_reviews=False,
+    )
+    advanced_review = form_s is not None and (
+        request.POST.get("advanced") or request.POST.get("workflow_mode") != "selected_changes"
+        or request.POST.get("reconciliation_mode") != "preserve" or request.POST.get("requested_activation_at")
+    )
+    if advanced_review:
+        form_s.auto_id = "advanced_%s"
+    picker = form_s if form_s is not None and not advanced_review else AutomationPublicationForm(station=station)
+    if not focused_batch:
+        plays = picker.fields["occurrences"].queryset.select_related("station")
+        if selected_week:
+            zone = station_zone(station)
+            plays = plays.filter(starts_at__gte=datetime.combine(selected_week, datetime.min.time(), zone),
+                                 starts_at__lt=datetime.combine(following_week, datetime.min.time(), zone))
+        picker.fields["occurrences"].queryset = plays
+        if not picker.is_bound:
+            if target_id and target:
+                picker.initial["target"] = target.pk
+            selected_play = safe_pk(request.GET.get("play"))
+            if selected_play and plays.filter(pk=selected_play).exists():
+                picker.initial["occurrences"] = [selected_play]
+    return {"station": station, "targets": targets, "target": target,
+            "publication_workspace": workspace, "selected_week": selected_week,
+            "research_gates": gates, "publication_cards": publication_cards,
+            "focused_batch": focused_batch, "preparation_form": form_p, "publication_form": picker,
+            "advanced_review": advanced_review,
+            "advanced_publication_form": form_s if advanced_review else AutomationPublicationForm(station=station, auto_id="advanced_%s")}
+
 
 
 def automation_dashboard(request):
-    """Owner-facing two approval workflow; all external work remains gated."""
+    """Review selected plays and run individually confirmed delivery steps."""
+    from .automation import restricted_target_blockers
+
+    def review_redirect(batch):
+        return redirect(f"/schedule/publish/?batch={batch.pk}#publication-{batch.pk}")
+
     station = resolve_active_station(request)
     if request.method == "POST":
         action = request.POST.get("action", "")
+        transitions = {
+            "approve_publication", "review_publication", "cancel_publication", "generate_nmg", "generate_bin",
+            "stage_publication", "activate_publication", "observe_publication", "rollback_publication",
+        }
+        if action in transitions:
+            batch_id = request.POST.get("batch", "")
+            if not (batch_id.isascii() and batch_id.isdecimal()
+                    and len(batch_id) <= 19 and 0 < int(batch_id) <= (1 << 63) - 1):
+                return HttpResponseBadRequest("Choose a valid schedule review.")
+            batch = get_object_or_404(
+                SchedulePublicationBatch.objects.select_related("guided_delivery"), pk=batch_id, target__station=station,
+            )
+            guided = getattr(batch, "guided_delivery", None)
+            if guided:
+                return redirect(f"/schedule/publish/?guided={guided.pk}")
+            if action in {"activate_publication", "observe_publication", "rollback_publication"}:
+                operation = batch.delivery_operations.order_by("-pk").first()
+                if (not operation or request.POST.get("operation_id") != str(operation.pk)
+                        or request.POST.get("operation_state") != operation.state):
+                    messages.error(request, "The delivery changed. Check its current status before confirming.")
+                    return review_redirect(batch)
+            if (action in {"approve_publication", "review_publication", "generate_nmg", "generate_bin"}
+                    and batch.delivery_operations.order_by("-pk").values_list("state", flat=True).first() == "activation_observed"):
+                messages.info(request, "Independent device confirmation is already recorded for this review.")
+                return review_redirect(batch)
+
         if action == "create_delivery_publication":
             item = get_object_or_404(PreparationBatchItem.objects.select_related("batch", "occurrence"), pk=request.POST.get("item"), batch__target__station=station)
             if not item.occurrence_id:
@@ -706,8 +937,7 @@ def automation_dashboard(request):
                 occurrence=item.occurrence,
                 defaults={"occurrence_revision": item.occurrence.revision, "operation": "add"},
             )
-            messages.success(request, "Selected schedule publication is ready for review.")
-            return redirect("schedule-delivery")
+            return review_redirect(batch)
         if action == "save_target_settings":
             return redirect("device-settings", pk=request.POST.get("target"))
         if action == "create_preparation":
@@ -716,7 +946,7 @@ def automation_dashboard(request):
                 batch = PreparationBatch.objects.create(target=form.cleaned_data["target"], label=form.cleaned_data["label"] or "Preparation batch")
                 for position, asset in enumerate(form.cleaned_data["assets"]):
                     PreparationBatchItem.objects.create(batch=batch, asset=asset, encode_before_transfer=form.cleaned_data["encode_before_transfer"], position=position)
-                messages.success(request, f"Preparation batch {batch.pk} created. Review and approve each item before execution.")
+                messages.success(request, "Media preparation saved. Review and approve each item before execution.")
                 return redirect("schedule-delivery")
             return render(request, "ultranexus_automation.html", _automation_context(request, form_p=form))
         if action == "toggle_preparation_item":
@@ -753,14 +983,17 @@ def automation_dashboard(request):
                     workflow_mode=form.cleaned_data["workflow_mode"],
                     requested_activation_at=form.cleaned_data["requested_activation_at"],
                 )
-                batch.full_clean()
-                batch.save()
-                for occurrence in form.cleaned_data["occurrences"]:
-                    OccurrenceRevisionSelection.objects.create(publication_batch=batch, occurrence=occurrence, occurrence_revision=occurrence.revision)
-                messages.success(request, f"Publication batch {batch.pk} created. Preview it before Approval 2.")
-                return redirect("schedule-delivery")
+                with transaction.atomic():
+                    batch.full_clean()
+                    batch.save()
+                    for occurrence in form.cleaned_data["occurrences"]:
+                        OccurrenceRevisionSelection.objects.create(
+                            publication_batch=batch, occurrence=occurrence, occurrence_revision=occurrence.revision,
+                        )
+                return review_redirect(batch)
             return render(request, "ultranexus_automation.html", _automation_context(request, form_s=form))
         if action == "set_publication_change":
+            batch = None
             try:
                 with transaction.atomic():
                     selection_ref = get_object_or_404(OccurrenceRevisionSelection.objects.select_related("publication_batch"),
@@ -787,13 +1020,16 @@ def automation_dashboard(request):
                 messages.success(request, "Selected controller change saved. Generate new artifacts before approval.")
             except (ValidationError, ValueError) as exc:
                 messages.error(request, "; ".join(exc.messages) if isinstance(exc, ValidationError) else str(exc))
-            return redirect("schedule-delivery")
+            return review_redirect(batch) if batch else redirect("schedule-publish")
         if action == "approve_publication":
             batch_id = request.POST.get("batch")
             with transaction.atomic():
                 initial = get_object_or_404(SchedulePublicationBatch, pk=batch_id, target__station=station)
                 Device.objects.select_for_update().get(pk=initial.target_id)
                 batch = SchedulePublicationBatch.objects.select_for_update().select_related("target").get(pk=batch_id)
+                if batch.delivery_operations.filter(state__in=ScheduleDeliveryOperation.ACTIVE).exists():
+                    messages.error(request, "Check the active delivery before approving its schedule again.")
+                    return review_redirect(batch)
                 selection_ids = list(batch.occurrence_selections.values_list("occurrence_id", flat=True))
                 list(Occurrence.objects.select_for_update().filter(pk__in=selection_ids))
                 selections = list(batch.occurrence_selections.select_for_update().select_related(
@@ -802,7 +1038,7 @@ def automation_dashboard(request):
                 ).order_by("occurrence__starts_at", "pk"))
                 try:
                     review = validate_review_token(batch, request.POST.get("review_token", ""))
-                except ValueError:
+                except (ValueError, UltraNexusError, OSError):
                     snapshot = None
                 else:
                     snapshot = publication_snapshot(batch)
@@ -817,8 +1053,11 @@ def automation_dashboard(request):
                         result["blockers"].append(f"{selection.occurrence.label}: occurrence revision changed")
                     asset = selection.occurrence.asset
                     if selection.operation != "delete" and asset and not schedule_ready_binding(asset, batch.target):
-                        result["blockers"].append(f"{selection.occurrence.label}: Approval 1 media preparation is not verified")
-                result["blockers"].extend(publication_artifact_blockers(batch))
+                        result["blockers"].append(f"{selection.occurrence.label}: media preparation is not verified")
+                try:
+                    result["blockers"].extend(publication_artifact_blockers(batch))
+                except (OSError, ValueError):
+                    result["blockers"].append("local schedule files could not be verified")
                 if snapshot is not None and not snapshot["controller_snapshot_hash"]:
                     result["blockers"].append("controller snapshot hash is required")
                 if result["blockers"]:
@@ -830,8 +1069,8 @@ def automation_dashboard(request):
                     # selection edits are serialized on the same batch/device boundary.
                     try:
                         final_review = validate_review_token(batch, request.POST.get("review_token", ""))
-                    except ValueError as exc:
-                        result["blockers"].append(str(exc))
+                    except (ValueError, UltraNexusError, OSError):
+                        result["blockers"].append("the current comparison could not be verified")
                         batch.approval_2_status = "stale"
                         batch.save(update_fields=["approval_2_status"])
                     else:
@@ -841,115 +1080,133 @@ def automation_dashboard(request):
                         final_snapshot["review_hash"] = final_review["review_hash"]
                         approve_snapshot(batch, final_snapshot, approval=2)
             if result["blockers"]:
-                messages.error(request, "Approval 2 blocked: " + "; ".join(result["blockers"]))
+                messages.error(request, "Approval could not be recorded. Check the current review and its next step.")
             else:
-                GuidedEpisodeDelivery.objects.filter(publication_batch=batch).update(state="approval_2")
-                messages.success(request, "Approval 2 recorded. No schedule coverage is created by approval.")
-            return redirect("schedule-delivery")
+                messages.success(request, "Schedule changes approved.")
+            return review_redirect(batch)
         if action == "review_publication":
-            batch = get_object_or_404(SchedulePublicationBatch, pk=request.POST.get("batch"), target__station=station)
+            if batch.delivery_operations.filter(state__in=ScheduleDeliveryOperation.ACTIVE).exists():
+                messages.error(request, "Check the active delivery before comparing the device schedule again.")
+                return review_redirect(batch)
             try:
-                snapshot = capture_controller_snapshot(batch)
-                review = publication_review(batch, snapshot)
-                if review.get("blockers"):
-                    messages.error(request, "Controller review blocked: " + "; ".join(review["blockers"]))
-                else:
-                    GuidedEpisodeDelivery.objects.filter(publication_batch=batch).update(
-                        state="change_review", change_review=review,
-                        change_review_hash=review.get("review_hash", ""))
-                    messages.success(request, "Controller BIN captured. Review the exact diff and media hashes before Approval 2.")
-            except (ValueError, ValidationError, OSError, UltraNexusError) as exc:
-                messages.error(request, "Controller review failed: " + str(exc))
-            return redirect("schedule-delivery")
+                capture_controller_snapshot(batch)
+                latest_operation = batch.delivery_operations.order_by("-pk").first()
+                if (latest_operation and latest_operation.state in {"failed", "rolled_back"}
+                        and batch.approval_2_status == "approved" and batch.approval_2_at
+                        and batch.approval_2_at <= latest_operation.updated_at):
+                    with transaction.atomic():
+                        Device.objects.select_for_update().get(pk=batch.target_id)
+                        current = SchedulePublicationBatch.objects.select_for_update().get(pk=batch.pk)
+                        if (current.approval_2_status == "approved" and current.approval_2_at
+                                and current.approval_2_at <= latest_operation.updated_at):
+                            invalidate_snapshot(current, approval=2, reason="device compared after delivery recovery")
+                messages.success(request, "Current device schedule saved for comparison.")
+            except (ValueError, ValidationError, OSError, UltraNexusError, RuntimeError):
+                messages.error(request, "The current device schedule could not be read. Check the device connection and try again.")
+            return review_redirect(batch)
         if action == "cancel_publication":
-            batch = get_object_or_404(SchedulePublicationBatch, pk=request.POST.get("batch"), target__station=station)
             try:
                 cancel_publication(batch.pk)
             except ValueError as exc:
                 messages.error(request, str(exc))
             else:
                 messages.success(request, "Publication cancelled. Prepared media and audit records were retained.")
-            return redirect("schedule-delivery")
+            return review_redirect(batch)
         if action == "generate_nmg":
-            batch = get_object_or_404(SchedulePublicationBatch, pk=request.POST.get("batch"), target__station=station)
-            try:
-                artifact = generate_nmg_artifact(batch)
-                messages.success(request, f"Generated and validated NMG revision {artifact.revision}: {artifact.content_hash}")
-            except (ValueError, ValidationError) as exc:
-                messages.error(request, str(exc))
-            return redirect("schedule-delivery")
+            current = batch.target.ultranexus_settings.filter(is_current=True).first()
+            if restricted_target_blockers(current):
+                messages.error(request, "Finish the playback device setup before generating the schedule file.")
+            elif batch.delivery_operations.filter(state__in=ScheduleDeliveryOperation.ACTIVE).exists():
+                messages.error(request, "Check the active delivery before generating a new schedule file.")
+            else:
+                try:
+                    generate_nmg_artifact(batch)
+                    messages.success(request, "Schedule file generated and checked.")
+                except (ValueError, ValidationError, OSError, UltraNexusError, RuntimeError) as exc:
+                    detail = str(exc) if isinstance(exc, ValueError) else "Check the qualified schedule template and try again."
+                    messages.error(request, f"The schedule file could not be generated. {detail}")
+            return review_redirect(batch)
         if action == "generate_bin":
-            batch = get_object_or_404(SchedulePublicationBatch, pk=request.POST.get("batch"), target__station=station)
-            key = f"generate-bin-{batch.pk}-{batch.controller_snapshot_hash or 'unpulled'}"
-            job, created = PublicationJob.objects.get_or_create(
-                idempotency_key=key, defaults={"publication_batch": batch, "kind": "generate_bin"})
-            if not created and job.status in {"failed", "cancelled"}:
-                job.status = "queued"; job.error = ""; job.finished_at = None
-                job.save(update_fields=["status", "error", "finished_at"])
-            messages.success(request, f"BIN generation queued (job {job.pk}); worker status is visible in the job record.")
-            return redirect("schedule-delivery")
+            with transaction.atomic():
+                Device.objects.select_for_update().get(pk=batch.target_id)
+                batch = SchedulePublicationBatch.objects.select_for_update().get(pk=batch.pk)
+                nmg = batch.artifact_revisions.filter(artifact_type="nmg").order_by("-revision").first()
+                candidate = batch.artifact_revisions.filter(artifact_type="bin").order_by("-revision").first()
+                if (batch.status == "cancelled" or not batch.controller_snapshot_id or not nmg
+                        or batch.delivery_operations.filter(state__in=ScheduleDeliveryOperation.ACTIVE).exists()):
+                    messages.error(request, "Complete the current review step before generating the delivery file.")
+                elif batch.jobs.filter(kind__in=("prepare_publication", "generate_nmg", "generate_bin"),
+                                       status__in=("queued", "running")).exists():
+                    messages.info(request, "File preparation is already in progress.")
+                else:
+                    try:
+                        candidate_ready = bool(candidate and not publication_artifact_blockers(batch)
+                                               and publication_review(batch).get("review_token"))
+                    except (OSError, ValueError, UltraNexusError):
+                        candidate_ready = False
+                    if candidate_ready:
+                        messages.info(request, "The delivery file is already available for this review.")
+                        return review_redirect(batch)
+                    key = f"generate-bin-{batch.pk}-{batch.controller_snapshot_id}-{nmg.pk}-{candidate.pk if candidate else 0}"
+                    job, created = PublicationJob.objects.get_or_create(
+                        idempotency_key=key, defaults={"publication_batch": batch, "kind": "generate_bin"})
+                    if not created and job.status in {"failed", "cancelled", "succeeded"}:
+                        job.status = "queued"
+                        job.error = ""
+                        job.started_at = None
+                        job.finished_at = None
+                        job.save(update_fields=["status", "error", "started_at", "finished_at"])
+                    messages.success(request, "Delivery file generation is queued. Refresh this review to check its status.")
+            return review_redirect(batch)
         if action == "stage_publication":
-            batch = get_object_or_404(SchedulePublicationBatch, pk=request.POST.get("batch"), target__station=station)
             if request.POST.get("confirm_stage") != "on":
                 messages.error(request, "Confirm the reviewed BIN hash before staging.")
             else:
                 try:
-                    operation = stage_publication(batch.pk, expected_hash=request.POST.get("expected_hash", ""))
-                    GuidedEpisodeDelivery.objects.filter(publication_batch=batch).update(
-                        state="staged", candidate_hash=operation.artifact.content_hash,
-                        current_hash=operation.base_hash, rollback_hash=operation.rollback_hash)
-                    messages.success(request, f"Candidate staged; current remote BIN retained as operation {operation.pk} rollback artifact.")
-                except (ValueError, ValidationError, UltraNexusError, OSError):
-                    messages.error(request, "Staging failed; review the operation and remote schedule before retrying.")
-            return redirect("schedule-delivery")
+                    stage_publication(batch.pk, expected_hash=request.POST.get("expected_hash", ""),
+                                      expected_approval=request.POST.get("approval_hash", ""))
+                    messages.success(request, "Delivery file staged. The current device schedule is saved for recovery.")
+                except (ValueError, ValidationError, UltraNexusError, OSError, RuntimeError):
+                    messages.error(request, "Staging failed. Check the delivery details and device schedule before trying again.")
+            return review_redirect(batch)
         if action == "activate_publication":
-            batch = get_object_or_404(SchedulePublicationBatch, pk=request.POST.get("batch"), target__station=station)
-            operation = batch.delivery_operations.order_by("-pk").first()
-            if request.POST.get("confirm_activate") != "on" or not operation:
+            if request.POST.get("confirm_activate") != "on":
                 messages.error(request, "A staged operation and final confirmation are required.")
             else:
                 try:
-                    operation = activate_publication(operation.pk, expected_hash=request.POST.get("expected_hash", ""))
-                    guided = GuidedEpisodeDelivery.objects.filter(publication_batch=batch).first()
-                    if guided:
-                        record_guided_delivery(guided, operation)
-                    messages.success(request, "LOADSCH acknowledged. Attach independent controller evidence before recording coverage.")
-                except (ValueError, ValidationError, UltraNexusError, OSError):
-                    messages.error(request, "Activation is uncertain or blocked; review the operation and controller evidence.")
-            return redirect("schedule-delivery")
+                    activate_publication(operation.pk, expected_hash=request.POST.get("expected_hash", ""))
+                    messages.success(request, "The device acknowledged activation. Record independent device confirmation.")
+                except (ValueError, ValidationError, UltraNexusError, OSError, RuntimeError):
+                    messages.error(request, "Activation could not be confirmed. Check the delivery details and device evidence.")
+            return review_redirect(batch)
         if action == "observe_publication":
-            batch = get_object_or_404(SchedulePublicationBatch, pk=request.POST.get("batch"), target__station=station)
-            operation = batch.delivery_operations.order_by("-pk").first()
-            if not operation or request.POST.get("confirm_observation") != "on":
+            if request.POST.get("confirm_observation") != "on":
                 messages.error(request, "Confirm independent activation evidence for a specific operation.")
             elif request.POST.get("expected_hash", "").lower() != operation.artifact.content_hash:
                 messages.error(request, "Observed candidate hash does not match the activation.")
             else:
                 try:
-                    operation = observe_activation(operation.pk, evidence_file=request.POST.get("evidence_file", ""))
-                    guided = GuidedEpisodeDelivery.objects.filter(publication_batch=batch).first()
-                    if guided:
-                        record_guided_observation(guided, operation_state=operation.state)
-                    messages.success(request, "Independent activation observation and uploaded coverage recorded.")
+                    observe_activation(operation.pk, evidence_file=request.POST.get("evidence_file", ""))
+                    messages.success(request, "Independent device confirmation and uploaded schedule coverage recorded.")
                 except (ValueError, ValidationError, UltraNexusError, OSError):
                     messages.error(request, "Activation evidence was not accepted; review the operation.")
-            return redirect("schedule-delivery")
+            return review_redirect(batch)
         if action == "rollback_publication":
-            batch = get_object_or_404(SchedulePublicationBatch, pk=request.POST.get("batch"), target__station=station)
-            operation = batch.delivery_operations.order_by("-pk").first()
-            if not operation or request.POST.get("confirm_rollback") != "on":
+            if request.POST.get("confirm_rollback") != "on":
                 messages.error(request, "Confirm a specific known-good rollback before restoring it.")
             else:
                 try:
-                    operation = rollback_publication(operation.pk, expected_rollback_hash=request.POST.get("rollback_hash", ""))
-                    guided = GuidedEpisodeDelivery.objects.filter(publication_batch=batch).first()
-                    if guided:
-                        record_guided_rollback(guided, operation)
-                    messages.success(request, "Known-good BIN restored and LOADSCH acknowledged; observe controller state separately.")
-                except (ValueError, ValidationError, UltraNexusError, OSError):
-                    messages.error(request, "Rollback is uncertain or blocked; inspect remote and controller state.")
-            return redirect("schedule-delivery")
-    return render(request, "ultranexus_automation.html", _automation_context(request))
+                    rollback_publication(operation.pk, expected_rollback_hash=request.POST.get("rollback_hash", ""),
+                                         expected_state=request.POST.get("operation_state"))
+                    messages.success(request, "The device acknowledged restoration. Check the device schedule before continuing.")
+                except (ValueError, ValidationError, UltraNexusError, OSError, RuntimeError):
+                    messages.error(request, "Restoration could not be confirmed. Check the device state before trying again.")
+            return review_redirect(batch)
+    context = _automation_context(request)
+    guided = getattr(context["focused_batch"], "guided_delivery", None)
+    if guided:
+        return redirect(f"/schedule/publish/?guided={guided.pk}")
+    return render(request, "ultranexus_automation.html", context)
 
 
 def device_list(request):
@@ -2193,11 +2450,11 @@ def week_view(request):
     tz = ZoneInfo(station.timezone) if station else ZoneInfo("America/Detroit")
     start = timezone.make_aware(datetime.combine(selected, datetime.min.time()), tz)
     end = timezone.make_aware(datetime.combine(selected + timedelta(days=7), datetime.min.time()), tz)
-    requested_mode = request.GET.get("view", "schedule")
+    requested_mode = request.GET.get("view", "capacity")
     # Preserve old bookmarked URLs while presenting only the two clear modes.
     view_mode = {"scheduled": "schedule", "availability": "capacity"}.get(requested_mode, requested_mode)
     if view_mode not in {"schedule", "capacity"}:
-        view_mode = "schedule"
+        view_mode = "capacity"
     occurrences = Occurrence.objects.filter(
         station=station, status="planned",
         starts_at__lt=end,

@@ -1,6 +1,6 @@
 import hashlib
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -8,7 +8,7 @@ from django.test import TestCase, override_settings
 from django.db import IntegrityError, transaction
 
 from pubtv.operations.automation import canonical_hash, publication_snapshot, settings_record_snapshot
-from pubtv.operations.models import (ActivationEvidence, ArtifactRevision, Device, Occurrence,
+from pubtv.operations.models import (ActivationEvidence, ArtifactRevision, AuditEvent, Device, Occurrence,
     ResearchGate, ScheduleDeliveryOperation, SchedulePublicationBatch, Station,
     UltraNexusTargetSettings, UploadedOccurrenceCoverage)
 from pubtv.operations.publication_delivery import (DELIVERY_GATES, activate_publication,
@@ -214,6 +214,9 @@ class AttendedDeliveryTests(TestCase):
         self.batch.save()
 
     def test_stage_activate_observe_and_rollback(self):
+        with self.assertRaisesRegex(ValueError, "approval changed"):
+            stage_publication(self.batch.pk, expected_hash=self.candidate_hash, expected_approval="stale",
+                              ftp_factory=FakeFTPAdapter, secret_resolver=lambda _: "example")
         with self.assertRaises(ValueError):
             stage_publication(self.batch.pk, expected_hash="0" * 64,
                               ftp_factory=FakeFTPAdapter, secret_resolver=lambda _: "example")
@@ -238,8 +241,15 @@ class AttendedDeliveryTests(TestCase):
         evidence.write_text(json.dumps({
             "target_id": self.target.pk, "artifact_sha256": self.candidate_hash,
             "schedule_path": "/internal/schedule/schedule.bin", "status": "observed_active",
-            "observed_at": "2026-10-02T12:00:00-04:00", "source": "operator_observation",
+            "observed_at": datetime.now(UTC).isoformat(), "source": "operator_observation",
         }))
+        valid = json.loads(evidence.read_text())
+        for invalid in (operation.updated_at - timedelta(minutes=10), datetime.now(UTC) + timedelta(days=1)):
+            evidence.write_text(json.dumps({**valid, "observed_at": invalid.isoformat()}))
+            with self.assertRaisesRegex(ValueError, "Observation time"):
+                observe_activation(operation.pk, evidence_file=str(evidence))
+            self.assertFalse(UploadedOccurrenceCoverage.objects.exists())
+        evidence.write_text(json.dumps(valid))
         operation = observe_activation(operation.pk, evidence_file=str(evidence))
         self.assertEqual(operation.state, "activation_observed")
         self.assertEqual(UploadedOccurrenceCoverage.objects.count(), 1)
@@ -251,6 +261,40 @@ class AttendedDeliveryTests(TestCase):
         self.assertEqual(UploadedOccurrenceCoverage.objects.filter(upload__state="active").count(), 0)
         self.assertEqual(ActivationEvidence.objects.filter(publication_batch=self.batch,
                                                             status="activation_observed").count(), 1)
+
+    def test_rollback_cannot_replace_an_unrelated_live_schedule_or_a_later_delivery(self):
+        operation = stage_publication(self.batch.pk, expected_hash=self.candidate_hash,
+                                      ftp_factory=FakeFTPAdapter, secret_resolver=lambda _: "example")
+        operation = activate_publication(operation.pk, expected_hash=self.candidate_hash,
+                                         ftp_factory=FakeFTPAdapter, secret_resolver=lambda _: "example",
+                                         socket_factory=lambda *args, **kwargs: FakeSocket())
+        live = "/internal/schedule/schedule.bin"
+        evidence = Path(self.directory.name) / "observed.json"
+        evidence.write_text(json.dumps({
+            "target_id": self.target.pk, "artifact_sha256": self.candidate_hash,
+            "schedule_path": live, "status": "observed_active",
+            "observed_at": datetime.now(UTC).isoformat(), "source": "operator_observation",
+        }))
+        operation = observe_activation(operation.pk, evidence_file=str(evidence))
+        observed = operation.updated_at
+        FakeFTPConnection.files[live] = b"a different live schedule"
+        with self.assertRaisesRegex(ValueError, "differs from the selected delivery"):
+            rollback_publication(operation.pk, expected_rollback_hash=self.base_hash,
+                                 ftp_factory=FakeFTPAdapter, secret_resolver=lambda _: "example")
+        self.assertEqual(FakeFTPConnection.files[live], b"a different live schedule")
+        self.assertIn(operation.remote_backup_path, FakeFTPConnection.files)
+        operation.refresh_from_db()
+        self.assertEqual(operation.state, "activation_observed")
+        self.assertEqual(operation.updated_at, observed)
+        self.assertTrue(AuditEvent.objects.filter(station=self.station, entity_id=operation.pk,
+                                                  action="rollback_rejected").exists())
+        ScheduleDeliveryOperation.objects.create(
+            publication_batch=self.batch, target=self.target, artifact=operation.artifact,
+            approval_hash=self.batch.approval_2_hash, base_hash=self.base_hash, state="staged",
+        )
+        with self.assertRaisesRegex(ValueError, "no longer current"):
+            rollback_publication(operation.pk, expected_rollback_hash=self.base_hash,
+                                 ftp_factory=FakeFTPAdapter, secret_resolver=lambda _: "example")
 
     def test_new_resources_require_registration_qualification(self):
         ResearchGate.objects.filter(target=self.target, key="resource_registration").delete()
@@ -364,7 +408,7 @@ class AttendedDeliveryTests(TestCase):
         evidence.write_text(json.dumps({
             "target_id": self.target.pk, "artifact_sha256": self.candidate_hash,
             "schedule_path": "/internal/schedule/schedule.bin", "status": "observed_active",
-            "observed_at": "2026-10-02T12:00:00-04:00", "source": "operator_observation",
+            "observed_at": datetime.now(UTC).isoformat(), "source": "operator_observation",
         }))
         operation = observe_activation(operation.pk, evidence_file=str(evidence))
         sockets = []

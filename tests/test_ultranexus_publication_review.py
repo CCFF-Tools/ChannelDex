@@ -23,18 +23,21 @@ class PublicationReviewTests(TestCase):
         self.assertFalse(review['blockers'])
         response = self.client.get('/schedule/publish/')
         self.assertEqual(response.status_code, 200)
-        self.assertContains(response, 'review_token')
+        self.assertContains(response, f'?batch={self.batch.pk}#publication-{self.batch.pk}')
         with patch('pubtv.operations.views.preview_schedule', return_value={'blockers': [], 'rows': []}):
+            focused = self.client.get('/schedule/publish/', {'batch': self.batch.pk})
+            token = focused.context['publication_cards'][0]['publication_review']['review_token']
+            self.assertContains(focused, f'name="review_token" value="{token}"')
             response = self.client.post('/automation/', {'action':'approve_publication', 'batch':self.batch.pk,
-                                                       'review_token':review['review_token']})
+                                                       'review_token':token})
         self.batch.refresh_from_db()
         self.assertEqual(self.batch.approval_2_status, 'approved')
         self.occurrence.revision += 1
         self.occurrence.save(update_fields=['revision'])
         with self.assertRaisesRegex(ValueError, 'changed'):
-            validate_review_token(self.batch, review['review_token'])
+            validate_review_token(self.batch, token)
         with self.assertRaises(ValueError):
-            validate_review_token(self.batch, review['review_token'] + 'tampered')
+            validate_review_token(self.batch, token + 'tampered')
 
     def test_diff_preserves_repeated_resource_events_and_real_moves(self):
         def row(occ, start, digest, slot):
