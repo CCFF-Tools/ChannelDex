@@ -38,7 +38,7 @@ class WorkflowHandoffTests(TestCase):
         self.assertContains(response, "Next planned use")
         self.assertContains(self.client.get("/schedule/"), "Weekly capacity")
         self.assertContains(self.client.get("/schedule/?view=schedule"), "Scheduled content")
-        self.assertContains(self.client.get("/week/?view=invalid"), 'value="capacity" selected')
+        self.assertContains(self.client.get("/week/?view=invalid"), 'view=capacity" aria-current="page">Availability')
 
     def test_unprepared_reusable_media_can_be_saved_to_schedule(self):
         response = self.client.post(f"/occurrences/new/?asset={self.asset.pk}", {

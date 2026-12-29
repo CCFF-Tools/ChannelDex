@@ -52,7 +52,8 @@ class UXOverhaulTests(TestCase):
     client = Client()
     show_form = client.get("/shows/new/")
     assert "station" not in show_form.context["form"].fields
-    assert show_form.content.decode().count('name="station"') == 1  # shared workspace selector only
+    assert 'name="station"' not in show_form.content.decode()
+    assert f'id="id_active_station" value="{station.pk}"' in show_form.content.decode()
     response = client.post("/shows/new/", {"station": 99999, "title": "Inherited", "code": "inherited"})
     assert response.status_code == 200
     assert not Show.objects.filter(code="inherited").exists()
@@ -137,7 +138,7 @@ class UXOverhaulTests(TestCase):
     assert ".schedule-modes a[aria-current=page]" in css
     assert '"staticfiles": {"BACKEND": "pubtv.config.static.DevelopmentManifestStaticFilesStorage"}' in settings
     assert "STATICFILES_STORAGE" not in settings
-    for mode, label in (("day", "Day"), ("week", "Week"), ("agenda", "Agenda"), ("recurring", "Recurring times")):
+    for mode, label in (("day", "Day"), ("week", "Week"), ("agenda", "Agenda"), ("recurring", "Upcoming show times")):
       response = Client().get(f"/schedule/?mode={mode}")
       assert response.status_code == 200
       assert f'aria-current="page">{label}</a>' in response.content.decode()
@@ -148,7 +149,7 @@ class UXOverhaulTests(TestCase):
     assert "overflow-wrap:normal;word-break:normal" in css
 
   def test_legacy_schedule_urls_mark_the_matching_view(self):
-    for path, label in (("/day/", "Day"), ("/week/", "Week"), ("/agenda/", "Agenda"), ("/schedule/recurring/", "Recurring times")):
+    for path, label in (("/day/", "Day"), ("/week/", "Week"), ("/agenda/", "Agenda"), ("/schedule/recurring/", "Upcoming show times")):
       response = Client().get(path)
       assert response.status_code == 200
       assert f'aria-current="page">{label}</a>' in response.content.decode()

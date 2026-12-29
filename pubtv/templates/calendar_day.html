@@ -1,15 +1,19 @@
 {% extends "base.html" %}
 {% block page_title %}{{ title }} · ChannelDex{% endblock %}
 {% block content %}
-<div class="page-heading"><p class="eyebrow">Schedule / Day</p><h1>{{ title }}</h1><p class="lede">One chronological timeline interleaves planned items with reserved, available, and virtual-channel intervals.</p></div>
+<nav class="date-nav" aria-label="Day dates">
+  <a href="{% url 'schedule' %}?mode=day&amp;date={{ previous_date|date:'Y-m-d' }}{% if request.GET.view == 'schedule' %}&amp;view=schedule{% endif %}">Previous day</a>
+  <h1>{{ selected_date|date:'l, F j, Y' }}</h1>
+  <a href="{% url 'schedule' %}?mode=day&amp;date={{ next_date|date:'Y-m-d' }}{% if request.GET.view == 'schedule' %}&amp;view=schedule{% endif %}">Next day</a>
+</nav>
 {% if alerts %}<aside class="alerts"><h2>Warnings</h2>{% for alert in alerts %}<p>{{ alert }}</p>{% endfor %}</aside>{% endif %}
 <p>Planned coverage: {{ coverage_label }}. Plans remain distinct from airing evidence.</p>
 <section class="timeline-list"><h2>Chronological day timeline</h2>
 {% for item in timeline %}
   {% if item.kind == 'occurrence' %}
-    <article class="list-card"><div class="item-time">{{ item.starts_at|date:'g:i a' }} - {{ item.ends_at|date:'g:i a' }}</div><div><strong>{{ item.occurrence.display_label }}</strong><p><span class="badge">{{ item.occurrence.schedule_context }}</span> · {{ item.occurrence.get_item_type_display }} · {{ item.occurrence.readiness.label }}</p></div><a class="button-link primary" href="{% url 'occurrence-workbench' item.occurrence.pk %}">Open workbench</a></article>
+    <article class="list-card" id="play-{{ item.occurrence.pk }}" tabindex="-1"><div class="item-time">{{ item.starts_at|date:'g:i a' }} - {{ item.ends_at|date:'g:i a' }}</div><div><strong>{{ item.occurrence.display_label }}</strong><p><span class="badge">{{ item.occurrence.schedule_context }}</span> · {{ item.occurrence.get_item_type_display }} · {% include "play_status.html" with play=item.occurrence %}</p></div><a class="button-link primary" href="{% url 'occurrence-workbench' item.occurrence.pk %}?origin=day&amp;date={{ selected_date|date:'Y-m-d' }}{% include "calendar_filters.html" %}">Review item</a></article>
   {% else %}
-    <article class="list-card capacity-row"><div class="item-time">{{ item.starts_at|date:'g:i a' }} - {{ item.ends_at|date:'g:i a' }}</div><div><span class="badge {{ item.interval.status }}">{{ item.interval.label }}</span>{% if item.interval.show_label %} · <strong>{{ item.interval.show_label }}</strong>{% endif %}</div></article>
+    <article class="list-card capacity-row"{% if item.interval.status == 'available' %} id="gap-{{ item.starts_at|date:'Hi' }}" tabindex="-1"{% endif %}><div class="item-time">{{ item.starts_at|date:'g:i a' }} - {{ item.ends_at|date:'g:i a' }}</div><div><span class="badge {{ item.interval.status }}">{% if item.interval.no_program %}No program{% elif item.interval.choice_date %}Show slot{% else %}{{ item.interval.label }}{% endif %}</span>{% if item.interval.show_label %} · <strong>{{ item.interval.show_label }}</strong>{% endif %}</div>{% include "reservation_action.html" with item=item.interval origin="day" %}</article>
   {% endif %}
 {% empty %}<div class="empty-state"><p>No planned or capacity intervals for this day.</p></div>{% endfor %}
 </section>

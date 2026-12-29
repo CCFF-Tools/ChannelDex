@@ -73,7 +73,8 @@ class DailyActionsTests(TestCase):
         device = Device.objects.create(station=self.station, name="Playback")
         failed = PreparationBatch.objects.create(target=device, status="failed")
         PreparationBatchItem.objects.create(batch=failed, asset=self.asset, execution_status="failed", blocker="Source changed")
-        waiting = PreparationBatch.objects.create(target=device, status="in_progress")
+        other_target = Device.objects.create(station=self.station, name="Second playback")
+        waiting = PreparationBatch.objects.create(target=other_target, status="approved")
         PreparationBatchItem.objects.create(batch=waiting, asset=self.asset, execution_status="pending")
         work = build_daily_work(self.station, date(2026, 10, 14))
         self.assertTrue(any(item["key"].startswith("preparation:") for group in work["action_groups"] for item in group["items"]))
@@ -190,3 +191,17 @@ class DailyActionsTests(TestCase):
         upcoming = next(group["items"] for group in work["action_groups"] if group["title"] == "Upcoming work")
         dates = [item["needed_at"][:10] for item in upcoming if item.get("needed_at")]
         self.assertEqual(dates, sorted(dates))
+
+    def test_latest_job_replaces_failure_in_work_and_old_retry_is_blocked(self):
+        device = Device.objects.create(station=self.station, name="Playback")
+        old = PreparationBatch.objects.create(target=device, status="failed")
+        job = old.items.create(asset=self.asset, execution_status="failed", blocker="Source changed")
+        current = PreparationBatch.objects.create(target=device, status="approved")
+        current.items.create(asset=self.asset, execution_status="pending")
+        work = build_daily_work(self.station, date(2026, 10, 14))
+        self.assertFalse(any("Source changed" in item["reason"] for group in work["action_groups"]
+                             for item in group["items"]))
+        self.assertEqual(len(work["waiting_items"]), 1)
+        self.client.post(f"/media/items/{job.pk}/retry/")
+        job.refresh_from_db()
+        self.assertEqual(job.execution_status, "failed")

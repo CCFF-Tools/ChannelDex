@@ -1,0 +1,8 @@
+{% if item.status == "available" %}
+<a href="{% url 'occurrence-create' %}?date={{ item.start|date:'Y-m-d' }}&amp;time={{ item.start|date:'H:i' }}&amp;origin={{ origin|default:'week' }}&amp;view={% if view_mode == "schedule" or request.GET.view == "schedule" %}schedule{% else %}capacity{% endif %}{% if origin == "day" %}{% include "calendar_filters.html" %}{% endif %}" aria-label="Add here on {{ item.start|date:'D M j, g:i a' }}">Add here</a>
+{% elif item.choice_date %}
+<a href="{% url 'choose-content' item.reserved_show_id %}?first_premiere_date={{ item.choice_date|date:'Y-m-d' }}">Choose content</a>
+{% elif item.no_program and view_mode == "capacity" %}<span>No program</span>
+{% elif item.assigned_cycle %}<a href="{% url 'cycle-edit' item.assigned_cycle.pk %}">Check showings</a>
+{% elif item.item and view_mode == "capacity" %}<a href="{% url 'occurrence-workbench' item.item.pk %}?origin=week&amp;date={{ item.start|date:'Y-m-d' }}&amp;view=capacity">Assigned · View showing</a>
+{% endif %}

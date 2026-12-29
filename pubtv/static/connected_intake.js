@@ -51,7 +51,8 @@
     try {
       var csrf = form.querySelector('[name=csrfmiddlewaretoken]').value;
       var originField = form.querySelector('[name=originating_station]');
-      var body = new URLSearchParams({kind: 'files'});
+      var singleFile = form.hasAttribute('data-single-file');
+      var body = new URLSearchParams({kind: singleFile ? 'file' : 'files'});
       if (originField) body.append('originating_station', originField.value);
       var response = await root.fetch(form.dataset.picker, {
         method: 'POST', headers: {'X-CSRFToken': csrf, 'Content-Type': 'application/x-www-form-urlencoded'}, body: body
@@ -60,7 +61,7 @@
       if (!response.ok) throw new Error(result.error || 'The local file chooser failed.');
       if (result.cancelled) status.textContent = 'File selection cancelled.';
       else if (result.paths && result.paths.length) {
-        area.value = mergePaths(area.value, result.paths).join('\n');
+        area.value = singleFile ? result.paths[0] : mergePaths(area.value, result.paths).join('\n');
         status.textContent = result.paths.length + ' file' + (result.paths.length === 1 ? '' : 's') + ' selected.';
         if (form.hasAttribute('data-inspect-on-pick')) {
           status.textContent = 'Checking selected files…';
@@ -74,6 +75,8 @@
 
   var choicesNode = root.document.getElementById('connected-intake-premiere-choices');
   var choices = choicesNode ? JSON.parse(choicesNode.textContent || '{}') : {};
+  var lengthsNode = root.document.getElementById('intake-lengths');
+  var lengths = lengthsNode ? JSON.parse(lengthsNode.textContent) : {};
   var rows = Array.from(root.document.querySelectorAll('[data-file-row]'));
   var editor = root.document.getElementById('connected-intake-review-form');
   var confirmation = root.document.querySelector('[data-confirm-media]');
@@ -85,6 +88,13 @@
     });
   }
 
+  if (editor) editor.addEventListener('keydown', function (event) {
+    if (event.key === 'Enter' && event.target.tagName === 'INPUT' && !event.isComposing) {
+      event.preventDefault();
+      var setup = event.target.closest('.inline-setup');
+      editor.requestSubmit((setup || editor).querySelector(setup ? 'button[name=setup]' : 'button[value=resolve]'));
+    }
+  });
   rows.forEach(function (row) {
     var kind = row.querySelector('[data-kind-select]');
     var episodeFields = row.querySelector('[data-episode-fields]');
@@ -126,8 +136,14 @@
           : !candidates.length ? 'No premiere dates configured. Save this file now or set up a premiere time.'
           : !available.length ? 'All listed dates are taken. Save without scheduling and choose a later date in the Library.'
           : 'Choosing a date also fills the show’s repeat slots until the next premiere. Times are Eastern.';
-        addSlot.hidden = !show.value || candidates.length > 0;
-        if (!addSlot.hidden) addSlot.search = '?show=' + encodeURIComponent(show.value);
+        addSlot.hidden = !show.value;
+        var repeat = candidates.length > 0;
+        addSlot.querySelector('summary').textContent = repeat ? 'Add a weekly repeat' : 'Set up a premiere time';
+        addSlot.querySelector('[data-save-slot]').value = (repeat ? 'repeat:' : 'premiere:') + row.dataset.rowIndex;
+        var length = lengths[show.value];
+        var duration = addSlot.querySelector('[data-duration]');
+        if (duration) duration.hidden = Boolean(length);
+        addSlot.querySelector('[data-inherited-length]').textContent = length ? 'Show length · ' + length : '';
       }
       if (encoding) {
         var reuse = row.querySelector('input[value="reuse"]:checked');
@@ -149,6 +165,9 @@
       premiere.value = available.includes(saved[show.value]) ? saved[show.value] : '';
       var hint = row.querySelector('[data-show-hint]');
       if (hint) hint.hidden = true;
+      var setup = row.querySelector('[data-create-show]');
+      if (setup && show.value) setup.open = false;
+      addSlot.open = false;
       previousShow = show.value;
     }
     if (show && premiere) show.addEventListener('change', changeShow);

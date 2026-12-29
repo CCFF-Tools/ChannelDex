@@ -14,8 +14,9 @@
   {% for row in rows %}
     <article class="list-card">
       <h3>{{ row.assignment.show }} · {{ row.assignment.episode.title }} · {{ row.assignment.premiere_date }}</h3>
-      <p>{{ row.asset.file_name }} · {{ row.asset.version }} · {{ row.readiness|title }}
-        {% if row.job %} · <a href="{% url 'media-queue' %}#item-{{ row.job.pk }}">Media preparation job</a>{% endif %}
+      <p>{{ row.asset.file_name }} · {{ row.asset.version }} · {{ row.video.label }}
+        {% if row.video.reason %} · {{ row.video.reason }}{% endif %}
+        {% if row.video.url %}<a href="{{ row.video.url }}">{{ row.video.action }}</a>{% endif %}
       </p>
       {% for blocker in row.blockers %}<p role="alert">{{ blocker }}</p>{% endfor %}
       <table>

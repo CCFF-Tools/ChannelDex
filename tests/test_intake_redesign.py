@@ -290,6 +290,19 @@ class ConnectedIntakeRequestTests(DjangoTestCase):
         self.assertContains(self.client.get(resume), "Check preparation")
         work = self.client.get("/work/")
         self.assertContains(work, "Source moved")
+        job_url = f"/media/preparation/?batch={item.batch_id}#item-{item.pk}"
+        self.assertContains(self.client.get(job_url), resume)
+        pages = [f"/schedule/?date={first}&view=schedule", f"/schedule/review/?date={first}&target={target.pk}",
+                 f"/schedule/?mode=agenda&date={first}", f"/schedule/?mode=day&date={first}",
+                 f"/episodes/{asset.episode_id}/", f"/occurrences/{Occurrence.objects.first().pk}/", resume]
+        for url in pages:
+            with self.subTest(url=url):
+                page = self.client.get(url)
+                self.assertContains(page, "Preparation failed")
+                self.assertContains(page, "Source moved")
+                self.assertContains(page, job_url)
+                self.assertNotContains(page, "Choose a video for this episode and its repeats")
+        self.assertNotContains(self.client.get(resume), "Approve reviewed changes")
         self.assertContains(work, f'/media/preparation/?batch={item.batch_id}#item-{item.pk}')
         self.assertNotContains(work, "Review delivery for Morning")
         inspection = MediaInspection.objects.create(asset=asset, target=target, file_size=5,
@@ -395,7 +408,7 @@ class ConnectedIntakeRequestTests(DjangoTestCase):
         draft.refresh_from_db()
         result = self.confirm(draft)
         self.assertEqual(result.status_code, 302)
-        self.assertContains(self.client.get(result.url), "Open schedule review", count=2)
+        self.assertContains(self.client.get(result.url), "Review for approval", count=2)
         self.assertEqual(SchedulePublicationBatch.objects.count(), 2)
         self.assertEqual(len(draft.payload["review_groups"]), 2)
         self.assertEqual(MediaAsset.objects.count(), 3)
@@ -653,7 +666,7 @@ class ConnectedIntakeRequestTests(DjangoTestCase):
             planned_duration_seconds=1800)
         response = self.client.get(f"/occurrences/{occurrence.pk}/")
         self.assertContains(response, f"/intake/?show={self.show.pk}&amp;episode={episode.pk}")
-        self.assertContains(response, "Review schedule change")
+        self.assertContains(response, "Review for approval")
         self.assertContains(response, f"&amp;play={occurrence.pk}")
         self.assertContains(response, "Change play")
         self.assertContains(response, "Open episode")
@@ -671,4 +684,140 @@ class ConnectedIntakeRequestTests(DjangoTestCase):
         response = self.client.get("/library/?view=reusable")
         self.assertContains(response, f'action="/media/assets/{asset.pk}/relink/"')
         self.assertContains(response, f'href="/intake/?asset={asset.pk}"')
-        self.assertContains(response, "Matching bytes retain this reusable version")
+        self.assertContains(response, "This file hasn’t been verified yet")
+        asset.content_identity = "a" * 64
+        asset.save(update_fields=["content_identity"])
+        self.assertContains(self.client.get("/library/?view=reusable"), "Matching bytes retain this reusable version")
+
+
+class FirstShowSetupTests(DjangoTestCase):
+    def setUp(self):
+        self.station = Station.objects.create(name="PUB-TV")
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.source = Path(folder.name) / "Harbor_Episode_1.mp4"
+        self.source.write_bytes(b"first")
+        self.payload = {"kind_1": "episode", "episode_id_1": "new", "episode_title_1": "Harbor Lights",
+                        "episode_number_1": "7", "originating_station": self.station.pk}
+
+    def start(self, paths=None, **kwargs):
+        response = self.client.post("/intake/", {"paths": paths or str(self.source), **kwargs})
+        self.url = response.url
+        self.draft = MediaIntakeDraft.objects.get()
+
+    def submit(self, **changes):
+        response = self.client.post(self.url, {**self.payload, "revision": self.draft.revision, **changes})
+        self.draft.refresh_from_db()
+        return response
+
+    @patch("pubtv.operations.premiere_planning.timezone.localdate", return_value=date(2029, 12, 31))
+    def test_new_show_first_showing_and_repeat_without_a_device(self, _today):
+        self.start()
+        self.assertContains(self.client.get(self.url), "Create and select show")
+        self.assertEqual(self.submit(setup="show:1", **{"show-1-title": "Harbor Hour", "show-1-code": "Harbor"}).status_code, 302)
+        show = Show.objects.get()
+        self.assertEqual(self.draft.payload["rows"][0]["metadata"]["show_id"], show.pk)
+        self.payload["show_id_1"] = show.pk
+        times = {"time-1-start": "19:00", "time-1-weekday": "2", "time-1-minutes": "30"}
+        self.assertEqual(self.submit(setup="premiere:1", **times).status_code, 302)
+        self.assertContains(self.client.get(self.url), "Wednesday, January 2, 2030")
+        self.payload["schedule_1"] = "2030-01-02"
+        self.assertEqual(self.submit(setup="repeat:1", **{"time-1-weekday": "4", "time-1-start": "09:00"}).status_code, 302)
+        self.assertFalse(Occurrence.objects.exists())
+        self.assertEqual(self.submit(action="resolve").status_code, 302)
+        page = self.client.get(self.url)
+        self.assertContains(page, "Harbor Lights")
+        self.assertContains(page, "2030-01-04")
+        self.assertEqual(self.submit(action="confirm").status_code, 302)
+        self.assertEqual(Episode.objects.get().episode_number, 7)
+        self.assertEqual(Occurrence.objects.filter(asset__isnull=False).count(), 2)
+        self.assertFalse(PreparationJob.objects.exists())
+        self.assertContains(self.client.get("/history/?tab=audit"), "Harbor")
+
+    def test_returning_show_starts_a_new_premiere_after_expired_times(self):
+        today = timezone.localdate()
+        show = Show.objects.create(station=self.station, title="Returning", code="R", slot_duration_seconds=1800)
+        old = RecurrenceSlot.objects.create(station=self.station, show=show, weekday=2, start_time=time(19),
+            duration_seconds=1800, is_premiere=True, active_until=today - timedelta(days=1))
+        episode = Episode.objects.create(show=show, title="Returning pilot")
+        MediaAsset.objects.create(station=self.station, episode=episode, file_name="Pilot.mp4", kind="source",
+                                  version="v1", local_path=str(self.source.with_name("Pilot.mp4")))
+        setup_url = f"/slots/new/?show={show.pk}&episode={episode.pk}"
+        self.assertContains(self.client.get("/work/"), setup_url.replace("&", "&amp;"))
+        self.assertContains(self.client.get(f"/episodes/{episode.pk}/"), setup_url.replace("&", "&amp;"))
+        form = self.client.get(setup_url).context["form"]
+        self.assertTrue(form["is_premiere"].value())
+        self.assertEqual(form["active_from"].value(), today)
+        self.start(show=show.pk)
+        self.payload["show_id_1"] = show.pk
+        response = self.submit(setup="premiere:1", **{"time-1-start": "19:00", "time-1-weekday": "2"})
+        self.assertEqual(response.status_code, 302)
+        old.refresh_from_db()
+        self.assertEqual(old.active_until, today - timedelta(days=1))
+        new = show.slots.exclude(pk=old.pk).get()
+        self.assertTrue(new.is_premiere)
+        self.assertEqual(new.active_from, today)
+        self.assertContains(self.client.get(self.url), "Add a weekly repeat")
+        self.assertNotContains(self.client.get("/work/"), setup_url.replace("&", "&amp;"))
+
+    def test_cancel_validation_stale_row_and_device_return_keep_edits(self):
+        second = self.source.with_name("another.mp4")
+        second.write_bytes(b"second")
+        self.start(f"{self.source}\n{second}")
+        self.payload.update(kind_2="episode", episode_id_2="new", episode_title_2="Second edited")
+        previous = self.draft.revision
+        self.assertEqual(self.submit(setup="show:2", **{"show-2-code": "Bad code"}).status_code, 400)
+        self.assertEqual(self.submit(setup="cancel:2").status_code, 302)
+        latest = self.draft.payload
+        for overrides in ({"setup": "show:1", "revision": previous}, {"setup": "premiere:3"}):
+            self.assertEqual(self.submit(**overrides).status_code, 400)
+            self.assertEqual(self.draft.payload, latest)
+        self.assertEqual([row["metadata"]["episode_title"] for row in latest["rows"]], ["Harbor Lights", "Second edited"])
+        self.assertFalse(Show.objects.exists())
+        response = self.submit(setup="destination:2")
+        self.assertContains(self.client.get(response.url), f"{self.url}#file-2")
+        self.assertEqual(self.submit(setup="resume:1").url, "/work/")
+        changed = self.client.get(response.url)
+        self.assertContains(changed, f'href="{self.url}"')
+        self.assertNotContains(changed, f"{self.url}#file-2")
+        self.assertContains(self.client.get(self.url), "Second edited")
+
+    @patch("pubtv.operations.premiere_planning.timezone.localdate", return_value=date(2029, 12, 31))
+    def test_dated_reservation_prefills_only_a_valid_date(self, _today):
+        show = Show.objects.create(station=self.station, title="Harbor Hour", code="Harbor")
+        RecurrenceSlot.objects.create(station=self.station, show=show, weekday=2, start_time=time(19),
+                                      duration_seconds=1800, is_premiere=True)
+        self.start(show=show.pk, first_premiere_date="2030-01-09")
+        self.assertContains(self.client.get(self.url), 'value="2030-01-09" selected')
+        self.assertFalse(Occurrence.objects.exists())
+
+    def test_discard_needs_current_revision_and_cannot_reopen_or_remove_saved_show(self):
+        self.start()
+        first = self.draft.revision
+        self.submit(setup="show:1", **{"show-1-title": "Harbor Hour", "show-1-code": "Harbor"})
+        self.assertContains(self.client.get("/work/"), "Unfinished media")
+        self.assertEqual(self.submit(action="discard", revision=first).status_code, 400)
+        self.assertContains(self.client.get(self.url), "Harbor Lights")
+        self.assertEqual(self.submit(action="discard").url, "/work/")
+        self.assertEqual(self.draft.state, "discarded")
+        self.assertFalse(self.draft.payload["rows"])
+        self.assertEqual(self.client.get(self.url).status_code, 404)
+        self.assertEqual(self.submit(action="confirm").status_code, 404)
+        self.assertNotContains(self.client.get("/work/"), "Unfinished media")
+        self.assertTrue(self.source.exists())
+        self.assertEqual(Show.objects.get().code, "Harbor")
+        self.assertFalse(PreparationJob.objects.exists())
+
+    @patch("pubtv.operations.premiere_planning.timezone.localdate", return_value=date(2029, 12, 31))
+    def test_reservation_beyond_first_page_survives_intake_and_confirmation(self, _today):
+        show = Show.objects.create(station=self.station, title="Harbor Hour", code="Harbor")
+        RecurrenceSlot.objects.create(station=self.station, show=show, weekday=2, start_time=time(19),
+                                      duration_seconds=1800, is_premiere=True)
+        self.start(show=show.pk, first_premiere_date="2030-06-05")
+        self.assertContains(self.client.get(self.url), 'value="2030-06-05" selected')
+        self.assertEqual(self.submit(action="resolve", show_id_1=show.pk, schedule_1="2030-06-05").status_code, 302)
+        page = self.client.get(self.url)
+        self.assertNotContains(page, 'id="file-1"')
+        self.assertContains(page, 'id="edit-file-1"')
+        self.assertEqual(self.submit(action="confirm").status_code, 302)
+        self.assertEqual(Occurrence.objects.get().weekly_assignment.premiere_date, date(2030, 6, 5))

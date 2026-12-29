@@ -1,0 +1,6 @@
+{% for video in states %}
+  <span class="video-state{% if video.state == 'failed' or video.state == 'blocked' %} status-warning{% endif %}">
+    {{ video.target.name }} · {{ video.label }}{% if video.reason %} · {{ video.reason }}{% endif %}
+    {% if video.url %}<a href="{{ video.url }}">{{ video.action }}</a>{% endif %}
+  </span>
+{% endfor %}

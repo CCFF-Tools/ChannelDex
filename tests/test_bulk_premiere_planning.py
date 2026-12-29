@@ -7,7 +7,7 @@ from django.test import TestCase
 from django.urls import reverse
 
 from pubtv.operations.models import (
-    AiringEvidence, Device, Episode, Occurrence, Preparation, RecurrenceSlot,
+    AiringEvidence, Device, Episode, MediaAsset, Occurrence, Preparation, RecurrenceSlot,
     Show, Station, UploadedOccurrenceCoverage, UploadedScheduleRevision,
     WeeklyEpisodeAssignment,
 )
@@ -179,3 +179,104 @@ class BulkPremierePlanningTests(TestCase):
         self.assertEqual(response.redirect_chain[0][0], "/schedule/?mode=week&date=2026-09-16&view=schedule")
         self.assertContains(response, "Planned 1 premiere cycle")
         self.assertEqual(response.context["view_mode"], "schedule")
+
+
+class DatedReservationTests(TestCase):
+    def setUp(self):
+        self.station = Station.objects.create(name="PUB-TV", timezone="America/Detroit")
+        self.show = Show.objects.create(station=self.station, title="Harbor Hour", code="Harbor")
+        for day in [2, 0]:
+            RecurrenceSlot.objects.create(station=self.station, show=self.show, weekday=day,
+                start_time=time(19), duration_seconds=1800, is_premiere=day == 2)
+        self.url = reverse("choose-content", args=[self.show.pk]) + "?first_premiere_date=2030-01-02"
+        self.episode = Episode.objects.create(show=self.show, title="Harbor Lights")
+        self.older = Episode.objects.create(show=self.show, title="Winter", status="previously_scheduled")
+
+    def test_confirmed_pending_is_never_suggested_or_booked_twice(self):
+        WeeklyEpisodeAssignment.objects.create(show=self.show, episode=self.episode, selection_type="premiere",
+            week_start=date(2029, 12, 24), premiere_date=date(2029, 12, 26))
+        response = self.client.get(self.url)
+        self.assertContains(response, "Already planned")
+        self.assertContains(response, "Harbor Lights")
+        self.assertNotContains(response, 'value="premiere:')
+        self.assertNotContains(self.client.get(reverse("bulk-premiere-planner", args=[self.show.pk])),
+                               'name="episode_ids"')
+        self.assertEqual(self.client.post(self.url, {"choice": f"premiere:{self.episode.pk}"}).status_code, 400)
+        self.assertEqual(self.client.post(self.url, {"choice": ""}).status_code, 400)
+        self.assertEqual(self.show.weekly_assignments.count(), 1)
+
+    def test_preview_followed_by_confirm_only_once(self):
+        for view in ("capacity", "schedule"):
+            self.assertContains(self.client.get(f"/schedule/?mode=week&date=2030-01-02&view={view}"), self.url)
+        self.assertContains(self.client.get("/work/?date=2030-01-02"), f"/schedule/choose/{self.show.pk}/")
+        suggested = self.client.get(self.url).context["suggested"]
+        self.assertEqual(suggested, self.episode)
+        response = self.client.post(self.url, {"choice": f"premiere:{suggested.pk}"})
+        self.assertContains(response, "Mon, Jan 7")
+        self.assertFalse(self.show.weekly_assignments.exists())
+        data = {"action": "confirm", "token": response.context["token"]}
+        self.assertEqual(self.client.post(self.url, data).status_code, 302)
+        self.assertEqual(self.client.post(self.url, data).status_code, 400)
+        self.assertEqual(self.episode.occurrences.count(), 2)
+        self.episode.refresh_from_db()
+        self.assertEqual(self.episode.status, "pending")
+
+    def test_older_episode_no_program_and_stale_recurrence(self):
+        preview = self.client.post(self.url, {"choice": f"rerun:{self.older.pk}"})
+        self.show.slots.filter(is_premiere=False).update(start_time=time(18))
+        post = {"action": "confirm", "token": preview.context["token"]}
+        self.assertEqual(self.client.post(self.url, post).status_code, 400)
+        self.assertFalse(self.show.weekly_assignments.exists())
+        for choice, url in [(f"rerun:{self.older.pk}", self.url), ("none", self.url.replace("01-02", "01-09"))]:
+            review = self.client.post(url, {"choice": choice})
+            self.assertEqual(self.client.post(url, {"action": "confirm", "token": review.context["token"]}).status_code, 302)
+        self.assertEqual(self.older.occurrences.filter(schedule_role="rerun").count(), 2)
+        self.assertTrue(self.show.weekly_assignments.filter(selection_type="none", episode=None).exists())
+        self.assertEqual(self.show.episodes.get(pk=self.episode.pk).status, "pending")
+
+    def test_only_video_is_reviewed_by_version_and_linked_to_the_whole_rerun(self):
+        video = MediaAsset.objects.create(station=self.station, episode=self.older, kind="source",
+                                          file_name="winter.mp4")
+        post = {"choice": f"rerun:{self.older.pk}"}
+        preview = self.client.post(self.url, post)
+        self.assertContains(preview, "winter.mp4")
+        video.version = "v2"
+        video.save()
+        stale = self.client.post(self.url, {"action": "confirm", "token": preview.context["token"]})
+        self.assertEqual(stale.status_code, 400)
+        self.assertFalse(self.older.occurrences.exists())
+        preview = self.client.post(self.url, post)
+        self.client.post(self.url, {"action": "confirm", "token": preview.context["token"]})
+        self.assertEqual(self.older.occurrences.filter(asset=video).count(), 2)
+
+    def test_multiple_versions_are_not_implicitly_selected(self):
+        for version in ("v1", "v2"):
+            MediaAsset.objects.create(station=self.station, episode=self.episode, kind="source",
+                                      file_name="episode.mp4", version=version)
+        preview = self.client.post(self.url, {"choice": f"premiere:{self.episode.pk}"})
+        self.assertContains(preview, "choose a video later")
+        self.client.post(self.url, {"action": "confirm", "token": preview.context["token"]})
+        self.assertEqual(self.episode.occurrences.filter(asset=None).count(), 2)
+
+    def test_changed_and_exception_repeats_are_never_silently_superseded(self):
+        from pubtv.operations.services import materialize_assignment
+
+        prior = WeeklyEpisodeAssignment.objects.create(show=self.show, episode=self.older, selection_type="rerun",
+            is_automatic_carry_forward=True, week_start=date(2029, 12, 31), premiere_date=date(2030, 1, 2))
+        materialize_assignment(prior)
+        play = prior.occurrences.first()
+        bulk = build_bulk_premiere_preview(show=self.show, episode_ids=[self.episode.pk],
+                                           first_premiere_date=prior.premiere_date)
+        preview = self.client.post(self.url, {"choice": "none"})
+        self.assertContains(preview, "Showings that will be replaced")
+        play.label = "Owner edit"
+        play.save()
+        self.assertEqual(self.client.post(self.url, {"action": "confirm",
+                                                   "token": preview.context["token"]}).status_code, 400)
+        with self.assertRaises(ValidationError):
+            confirm_bulk_premiere_plan(token=bulk["token"])
+        play.is_exception = True
+        play.save()
+        self.assertContains(self.client.post(self.url, {"choice": "none"}), "individual change", status_code=400)
+        self.assertEqual(WeeklyEpisodeAssignment.objects.get().pk, prior.pk)
+        self.assertEqual(prior.occurrences.filter(status="planned").count(), 2)

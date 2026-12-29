@@ -46,6 +46,27 @@ def pending_reviews(station, plays):
     return by_play
 
 
+def matching_open_review(station, target, plays):
+    """Resume only identical unapproved additions, never a prior delivery or edit."""
+    if not plays or target.station_id != station.pk:
+        return None
+    from .automation import publication_cycle_provenance_blockers
+
+    wanted = {(p.pk, p.revision) for p in plays}
+    for batch in SchedulePublicationBatch.objects.filter(
+        target=target, status="previewed", approval_2_status="pending",
+        workflow_mode="selected_changes", reconciliation_mode="preserve",
+        requested_activation_at=None, guided_delivery=None, delivery_operations=None,
+        occurrence_selections__occurrence=plays[0],
+    ).prefetch_related("occurrence_selections").order_by("-pk"):
+        selections = list(batch.occurrence_selections.all())
+        if any(s.operation != "add" for s in selections) or publication_cycle_provenance_blockers(batch):
+            continue
+        if {(s.occurrence_id, s.occurrence_revision) for s in selections} == wanted:
+            return batch
+    return None
+
+
 def station_zone(station):
     try:
         return ZoneInfo(station.timezone)
@@ -109,18 +130,12 @@ def review_issues(preview, *, target, configured):
             elif reason == "verified media transfer is missing":
                 key = ("transfer", play.asset_id)
                 label = play.asset.file_name
-                job = (play.asset.preparation_batch_items.filter(batch__target=target, batch__removed_from_list=False)
-                       .exclude(batch__status__in=("draft", "cancelled", "in_progress")).order_by("-pk").first())
-                if job:
-                    url = reverse("media-queue") + f"?batch={job.batch_id}#item-{job.pk}"
-                    action = "Check preparation"
-                elif not configured:
-                    url = reverse("device-settings", args=[target.pk])
-                    action = "Set up the playback device"
-                else:
-                    url = reverse("connected-intake") + f"?asset={play.asset_id}&target={target.pk}"
-                    action = "Prepare video"
-                reason = f"Transfer to {target.name} hasn’t been verified"
+                from .schedule_preparation import media_readiness
+                video = media_readiness(play.asset, target)
+                url, action = video["url"], video["action"]
+                reason = f"{target.name} · {video['label']}"
+                if video["reason"]:
+                    reason += " · " + video["reason"]
             issues[key] = {"label": label, "reason": reason, "action": action, "url": url}
     return list(issues.values()), [text for text in preview["blockers"] if text not in explained]
 

@@ -1,11 +1,19 @@
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 from django.db import transaction, connection
-from django.db.models import F, Q
+from django.db.models import Q
 from django.core.exceptions import ValidationError
 from django.utils import timezone
 from django.core.signing import TimestampSigner, BadSignature
 from .models import Occurrence, Episode, RecurrenceSlot, UploadedScheduleRevision, UploadedOccurrenceCoverage, WeeklyEpisodeAssignment, Preparation, AssetPreparation, AssetTargetTransfer, AiringEvidence, AuditEvent
+
+
+def has_upcoming_premiere(show):
+    """Expired definitions remain available for history, not new assignments."""
+    today = timezone.localdate(timezone=ZoneInfo(show.station.timezone))
+    return show.slots.filter(is_premiere=True).filter(
+        Q(active_until__isnull=True) | Q(active_until__gte=today)
+    ).exists()
 
 
 def pending_episode_sort_key(episode):
@@ -130,20 +138,24 @@ def next_premiere_date(show, after=None):
     return None
 
 
-def suggested_pending_episode(show):
-    if show.archived_at:
-        return None
-    return show.episodes.filter(status="pending", archived_at__isnull=True).exclude(
-        weeklyepisodeassignment__show=show,
-        weeklyepisodeassignment__selection_type="premiere",
-    ).order_by(
-        F("intended_air_order").asc(nulls_last=True),
-        F("intended_premiere_date").asc(nulls_last=True),
-        # received_at is a derived Python property; order by its preserved
-        # legacy source column for a stable FIFO-compatible database order.
-        F("legacy_received_at").asc(nulls_last=True),
-        "pk",
-    ).first()
+def eligible_premieres(show):
+    """A planned premiere stays pending until upload reconciliation, but cannot be booked twice."""
+    assigned = WeeklyEpisodeAssignment.objects.filter(
+        show=show, selection_type="premiere", episode_id__isnull=False,
+    ).values("episode_id")
+    return show.episodes.filter(
+        status="pending", archived_at__isnull=True, show__archived_at__isnull=True,
+    ).exclude(pk__in=assigned)
+
+
+def suggested_pending_episode(show, day=None):
+    choices = sorted(eligible_premieres(show).prefetch_related("deliveries"), key=pending_episode_sort_key)
+    if day:
+        dated = next((item for item in choices if item.intended_premiere_date == day), None)
+        if dated:
+            return dated
+        choices = [item for item in choices if not item.intended_premiere_date]
+    return choices[0] if choices else None
 
 
 def occurrences_for_cycle(assignment):
@@ -365,11 +377,7 @@ def calendar_capacity(station, selected_date, days=1):
             item = reservation["item"]
             show = reservation["show"]
             show_label = show.title if show else None
-            runtime = None
-            if item and item.episode_id:
-                runtime = item.episode.runtime_seconds
-            elif item and item.asset_id:
-                runtime = item.asset.runtime_seconds
+            runtime = item.actual_runtime_seconds if item else None
             # Render only the portion not already occupied by an earlier
             # reservation; availability still uses the merged union.
             filler_start = max(reservation["start"], cursor)
@@ -383,7 +391,7 @@ def calendar_capacity(station, selected_date, days=1):
                 if content_end < reservation["end"]:
                     intervals.append({"start": content_end.astimezone(tz), "end": reservation["end"].astimezone(tz), "status": "virtual-channel-filler", "label": "Virtual-channel filler (reserved)", "item": item, "show_label": show_label})
             elif reservation["source"] == "recurring":
-                intervals.append({"start": filler_start.astimezone(tz), "end": reservation["end"].astimezone(tz), "status": "reserved", "label": "Reserved (runtime not determined)", "item": item, "show_label": show_label})
+                intervals.append({"start": filler_start.astimezone(tz), "end": reservation["end"].astimezone(tz), "status": "reserved", "label": "Reserved (runtime not determined)", "item": item, "show_label": show_label, "reserved_show_id": show.pk if show else None})
             else:
                 intervals.append({"start": filler_start.astimezone(tz), "end": reservation["end"].astimezone(tz), "status": "reserved", "label": "Reserved", "item": item, "show_label": show_label})
             cursor = max(cursor, reservation["end"])
@@ -398,6 +406,13 @@ def preparation_readiness(occurrence):
     This describes readiness and upload coverage only; it is never evidence that
     an item aired.
     """
+    if occurrence.item_type == "live":
+        programmed = occurrence.programming.filter(device__station_id=occurrence.station_id).exclude(
+            slot_assignment="",
+        ).exists()
+        return {"complete": int(programmed), "total": 1, "label": "Live · no video required",
+                "ready": programmed, "programming_recorded": programmed}
+
     required = ["source_available", "ame_preset", "ftp_output_device", "library_registration", "slot_assignment", "uploaded_schedule_revision"]
     prep = getattr(occurrence, "preparation", None)
     asset = occurrence.asset
@@ -413,44 +428,35 @@ def preparation_readiness(occurrence):
         for row in occurrence.programming.all()
         if row.slot_assignment
     }
-    if occurrence.item_type == "live":
-        values = {field: "N/A (live)" for field in required}
-        values["slot_assignment"] = ""
-        values["uploaded_schedule_revision"] = ""
-        if prep:
-            values.update({field: getattr(prep, "slot_assignment", "") for field in ("slot_assignment",)})
-        values["slot_assignment"] = bool(programmed_by_device) or values["slot_assignment"]
-        values["uploaded_schedule_revision"] = bool(coverage_devices)
-    else:
-        values = {field: "" for field in required}
-        values["source_available"] = getattr(asset_prep, "source_available", "") if asset_prep else ""
-        values["ame_preset"] = getattr(asset_prep, "ame_preset", "") if asset_prep else ""
-        complete_transfer_devices = {
-            transfer.device_id for transfer in transfers
-            if transfer.ftp_details and transfer.library_registration
-        }
-        # Legacy transfer text can still participate only when it names the
-        # same concrete device used by programming and upload coverage.
-        if not complete_transfer_devices and prep and prep.legacy_ftp_output_device and prep.library_registration:
-            legacy_name = prep.legacy_ftp_output_device.strip()
-            complete_transfer_devices = set(
-                occurrence.programming.filter(device__name=legacy_name, slot_assignment__gt="")
-                .values_list("device_id", flat=True)
-            )
-        chain_devices = complete_transfer_devices & set(programmed_by_device) & coverage_devices
-        chain_ready = bool(chain_devices)
-        transfer = next((item for item in transfers if item.device_id in chain_devices), None)
-        values["ftp_output_device"] = transfer.ftp_details if transfer else (getattr(prep, "legacy_ftp_output_device", "") if prep else "")
-        values["library_registration"] = transfer.library_registration if transfer else (getattr(prep, "library_registration", "") if prep else "")
-        values["slot_assignment"] = bool(chain_ready)
-        values["uploaded_schedule_revision"] = bool(chain_ready)
-        if prep:
-            # Legacy records remain usable until their canonical facts are entered.
-            values["source_available"] = values["source_available"] or prep.source_available
-            values["ame_preset"] = values["ame_preset"] or prep.ame_preset
-            if not chain_ready:
-                values["slot_assignment"] = ""
-                values["uploaded_schedule_revision"] = ""
+    values = {field: "" for field in required}
+    values["source_available"] = getattr(asset_prep, "source_available", "") if asset_prep else ""
+    values["ame_preset"] = getattr(asset_prep, "ame_preset", "") if asset_prep else ""
+    complete_transfer_devices = {
+        transfer.device_id for transfer in transfers
+        if transfer.ftp_details and transfer.library_registration
+    }
+    # Legacy transfer text can still participate only when it names the
+    # same concrete device used by programming and upload coverage.
+    if not complete_transfer_devices and prep and prep.legacy_ftp_output_device and prep.library_registration:
+        legacy_name = prep.legacy_ftp_output_device.strip()
+        complete_transfer_devices = set(
+            occurrence.programming.filter(device__name=legacy_name, slot_assignment__gt="")
+            .values_list("device_id", flat=True)
+        )
+    chain_devices = complete_transfer_devices & set(programmed_by_device) & coverage_devices
+    chain_ready = bool(chain_devices)
+    transfer = next((item for item in transfers if item.device_id in chain_devices), None)
+    values["ftp_output_device"] = transfer.ftp_details if transfer else (getattr(prep, "legacy_ftp_output_device", "") if prep else "")
+    values["library_registration"] = transfer.library_registration if transfer else (getattr(prep, "library_registration", "") if prep else "")
+    values["slot_assignment"] = bool(chain_ready)
+    values["uploaded_schedule_revision"] = bool(chain_ready)
+    if prep:
+        # Legacy records remain usable until their canonical facts are entered.
+        values["source_available"] = values["source_available"] or prep.source_available
+        values["ame_preset"] = values["ame_preset"] or prep.ame_preset
+        if not chain_ready:
+            values["slot_assignment"] = ""
+            values["uploaded_schedule_revision"] = ""
     complete = sum(1 for value in values.values() if value not in ("", None, "no", False))
     return {"complete": complete, "total": len(required), "label": f"{complete} of {len(required)} preparation steps recorded", "ready": complete == len(required)}
 

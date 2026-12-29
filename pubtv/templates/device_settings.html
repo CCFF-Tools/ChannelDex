@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% block page_title %}{{ target.name }} device{% endblock %}
-{% block content %}
+{% block content %}{% if draft_url %}<p><a href="{{ draft_url }}">Back to your saved media draft</a></p>{% endif %}
 <div class="page-heading"><p class="eyebrow">Settings / Device</p><h1>{{ target.name }}</h1><p class="lede">Keep connection and local preparation tools editable. Qualification evidence is observed here and approved separately. <a href="{% url 'help' %}">Read workflow help</a>.</p></div>
 <form method="post" class="stacked-form list-card">{% csrf_token %}{% include "originating_station_field.html" %}{{ form.settings_version }}{{ form.non_field_errors }}
   <h2>Connection</h2>

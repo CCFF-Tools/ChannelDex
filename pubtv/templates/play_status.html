@@ -1,0 +1,6 @@
+{% if play.item_type == 'live' %}{{ play.readiness.label }}
+{% elif play.video_states %}{% include "video_status.html" with states=play.video_states %}
+{% elif not play.asset_id and play.episode_id %}Choose a video
+{% elif play.readiness.ready %}{{ play.readiness.label }}
+{% elif play.asset_id %}Video selected · preparation unconfirmed
+{% else %}No video selected{% endif %}

@@ -36,6 +36,20 @@ class MediaQueueAcceptanceTests(TestCase):
         return [{"file": self.upload(f"{i}-{title}.mp4"), "new_title": title,
                  "encode_before_transfer": encode} for i, title in enumerate(titles)]
 
+    def test_later_job_replaces_old_attention_count_without_removing_history(self):
+        asset = MediaAsset.objects.create(station=self.station, kind="source", file_name="movie.mp4")
+        older = PreparationBatch.objects.create(target=self.target, show=self.show, status="failed")
+        old = PreparationBatchItem.objects.create(asset=asset, batch=older, execution_status="failed")
+        later = PreparationBatch.objects.create(target=self.target, show=self.show, status="approved")
+        PreparationBatchItem.objects.create(asset=asset, batch=later, execution_status="queued")
+        summary = queue_summary(self.station)
+        self.assertEqual(summary["counts"]["failed"], 0)
+        self.assertEqual(summary["counts"]["queued"], 1)
+        self.assertIn(old.pk, [row["id"] for row in summary["items"]])
+        self.assertEqual(accepted_media_batches(self.station, "attention"), [])
+        self.assertEqual(accepted_media_batches(self.station, "active"), [later])
+        self.assertIn(older, accepted_media_batches(self.station))
+
     def test_effective_state_drives_attention_for_stale_ready_and_excludes_cancelled_removed(self):
         episode = Episode.objects.create(show=self.show, title="State contract")
         asset = MediaAsset.objects.create(station=self.station, episode=episode, file_name="state.mxf", kind="encoded", version="v1")
@@ -73,7 +87,10 @@ class MediaQueueAcceptanceTests(TestCase):
         self.assertContains(response, "Preparation needs attention")
         self.assertContains(response, self.target.destination_label)
         self.assertContains(response, self.other_target.destination_label)
-        self.assertContains(response, f"scope=attention#item-{failed.pk}")
+        self.assertContains(response, f"/media/preparation/?batch={failed_batch.pk}#item-{failed.pk}")
+        focused = self.client.get(f"/media/preparation/?batch={failed_batch.pk}")
+        self.assertContains(focused, f'id="item-{failed.pk}"')
+        self.assertNotContains(focused, "Foreign target")
         self.assertNotContains(response, foreign_target.destination_label)
 
     def compatible_probe(self):

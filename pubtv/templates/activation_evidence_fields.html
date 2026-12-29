@@ -1,0 +1,23 @@
+{% load static %}
+<p><strong>Independent verification required.</strong> ChannelDex sent the reviewed schedule BIN and {{ operation.target }} acknowledged the activation command. Check the device’s active schedule before recording delivery.</p>
+<p>Use a local JSON record from an independent check of the active schedule in the controller or WinLGX. If you checked the device directly, use a record of what you observed. The activation acknowledgement alone cannot confirm the active schedule.</p>
+<p>Confirmation records upload coverage in <a href="{% url 'history' %}?tab=uploads">History → Uploaded schedules</a>. Airing evidence is recorded separately.</p>
+<details>
+  <summary>Evidence file format</summary>
+  <p>Use a UTF-8 JSON file containing one object with these fields from the observation:</p>
+  <dl class="facts">
+    <dt><code>target_id</code></dt><dd>Device ID as a number. This delivery is for {{ operation.target }} ({{ operation.target_id }}).</dd>
+    <dt><code>artifact_sha256</code></dt><dd>SHA-256 of the observed active BIN. The reviewed fingerprint is <code>{{ operation.artifact.content_hash }}</code>.</dd>
+    <dt><code>schedule_path</code></dt><dd>Active schedule path <code>/internal/schedule/schedule.bin</code>.</dd>
+    <dt><code>status</code></dt><dd><code>observed_active</code> for a schedule confirmed active on the device.</dd>
+    <dt><code>observed_at</code></dt><dd>Actual observation time in ISO 8601 with a UTC offset. Use a time between the device acknowledgement at <time datetime="{{ operation.updated_at|date:'c' }}">{{ operation.updated_at|date:"M j, Y, H:i:s T" }}</time> and now.</dd>
+    <dt><code>source</code></dt><dd><code>controller</code>, <code>winlgx</code>, or <code>operator_observation</code>, according to who or what made the check.</dd>
+  </dl>
+</details>
+<label for="activation-evidence-{{ operation.pk }}">Local evidence file path</label>
+<input id="activation-evidence-{{ operation.pk }}" name="evidence_file" aria-describedby="activation-evidence-help-{{ operation.pk }}" required spellcheck="false">
+<p id="activation-evidence-help-{{ operation.pk }}" class="helptext">Choose a local evidence file or paste its full path.</p>
+<button type="button" data-evidence-picker="{% url 'browse-path' %}" hidden>Choose evidence file</button>
+<p data-evidence-picker-status role="status" class="helptext"></p>
+<label><input type="checkbox" name="confirm_observation" required> I verified that this device activated this exact schedule file.</label>
+<script type="module" src="{% static 'activation_evidence.js' %}"></script>

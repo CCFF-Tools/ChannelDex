@@ -155,12 +155,15 @@ class TodoWorkflowTests(TestCase):
         UploadedOccurrenceCoverage.objects.create(upload=upload, occurrence=normal, occurrence_revision=normal.revision)
         self.assertTrue(preparation_readiness(normal)["ready"])
         live = Occurrence.objects.create(station=self.station, item_type="live", label="Live", starts_at=normal.starts_at, planned_duration_seconds=1800)
-        self.assertEqual(preparation_readiness(live)["label"], "4 of 6 preparation steps recorded")
+        self.assertEqual(preparation_readiness(live)["label"], "Live · no video required")
+        self.assertFalse(preparation_readiness(live)["programming_recorded"])
         OccurrenceProgramming.objects.create(occurrence=live, device=device, slot_assignment="slot")
-        self.assertEqual(preparation_readiness(live)["label"], "5 of 6 preparation steps recorded")
+        programmed = preparation_readiness(live)
+        self.assertTrue(programmed["programming_recorded"])
+        self.assertEqual(programmed["label"], "Live · no video required")
         live_upload = UploadedScheduleRevision.objects.create(device=device, external_reference="live-upload")
         UploadedOccurrenceCoverage.objects.create(upload=live_upload, occurrence=live, occurrence_revision=live.revision)
-        self.assertTrue(preparation_readiness(live)["ready"])
+        self.assertEqual(preparation_readiness(live), programmed)
 
     def test_day_cross_midnight_and_dst_capacity_totals(self):
         Occurrence.objects.create(station=self.station, item_type="filler", label="Overnight", starts_at=datetime(2026,1,5,4,59,tzinfo=dt_timezone.utc), planned_duration_seconds=120)
@@ -267,7 +270,7 @@ class TodoWorkflowTests(TestCase):
         self.assertIn('class="week-block scheduled-block"', scheduled_body)
         self.assertIn('class="schedule-context"', scheduled_body)
         self.assertNotIn('class="badge">Manual schedule item', scheduled_body)
-        self.assertIn('name="view"', scheduled_body)
+        self.assertIn('aria-label="Week view"', scheduled_body)
 
         capacity = client.get("/week/?date=2026-01-05&view=capacity")
         self.assertEqual(capacity.status_code, 200)
@@ -277,13 +280,13 @@ class TodoWorkflowTests(TestCase):
         self.assertIn('class="capacity-block reserved"', capacity_body)
         self.assertEqual(capacity_body.count('class="capacity-block reserved"'), 1)
         self.assertNotIn('class="week-block scheduled-block"', capacity_body)
-        self.assertIn('value="capacity" selected', capacity_body)
+        self.assertIn('view=capacity" aria-current="page">Availability', capacity_body)
 
         default = client.get("/week/?date=2026-01-05")
         default_body = default.content.decode()
-        self.assertIn('value="capacity" selected', default_body)
-        self.assertNotIn('value="schedule" selected', default_body)
-        self.assertLess(default_body.index('value="capacity"'), default_body.index('value="schedule"'))
+        self.assertIn('view=capacity" aria-current="page">Availability', default_body)
+        self.assertNotIn('view=schedule" aria-current="page">Scheduled content', default_body)
+        self.assertLess(default_body.index('>Availability</a>'), default_body.index('>Scheduled content</a>'))
 
         # Old bookmarks map to the capacity-only view instead of restoring the
         # former redundant episode-plus-reservation overlay.

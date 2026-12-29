@@ -1,29 +1,21 @@
 {% extends "base.html" %}
 {% block page_title %}{% if view_mode == 'capacity' %}Weekly capacity{% else %}Scheduled content{% endif %} · ChannelDex{% endblock %}
 {% block content %}
-<div class="page-heading">
-  <p class="eyebrow">Schedule / Week</p>
-  <h1>{% if view_mode == 'capacity' %}Weekly capacity{% else %}Scheduled content{% endif %}</h1>
-  {% if view_mode == 'capacity' %}
-    <p class="lede">See available time and reserved show slots for the week. Choose Scheduled content to see the programs and other items planned for those times.</p>
-  {% else %}
-    <p class="lede">See what’s playing and which shows still need an episode. Planned returns to the virtual channel are labeled separately.</p>
-  {% endif %}
+<div class="week-heading">
+  <nav class="date-nav" aria-label="Week dates">
+    <a href="{% url 'schedule' %}?mode=week&amp;date={{ previous_week|date:'Y-m-d' }}&amp;view={{ view_mode }}">Previous week</a>
+    <h1>Week of {{ selected_date|date:'M j, Y' }}</h1>
+    <a href="{% url 'schedule' %}?mode=week&amp;date={{ next_week|date:'Y-m-d' }}&amp;view={{ view_mode }}">Next week</a>
+  </nav>
+  <nav class="week-layers" aria-label="Week view">
+    <a href="{% url 'schedule' %}?mode=week&amp;date={{ focus_date|date:'Y-m-d' }}&amp;view=capacity"{% if view_mode == 'capacity' %} aria-current="page"{% endif %}>Availability</a>
+    <a href="{% url 'schedule' %}?mode=week&amp;date={{ focus_date|date:'Y-m-d' }}&amp;view=schedule"{% if view_mode == 'schedule' %} aria-current="page"{% endif %}>Scheduled content</a>
+  </nav>
 </div>
-<form class="calendar-filter" method="get">
-  <input type="hidden" name="mode" value="week">
-  <input type="hidden" name="date" value="{{ selected_date|date:'Y-m-d' }}">
-  <label for="week-view">Week view</label>
-  <select id="week-view" name="view">
-    <option value="capacity"{% if view_mode == 'capacity' %} selected{% endif %}>Availability and reserved blocks</option>
-    <option value="schedule"{% if view_mode == 'schedule' %} selected{% endif %}>Scheduled content</option>
-  </select>
-  <button type="submit">Apply</button>
-</form>
 {% if week_reviews %}
   <section class="week-reviews" aria-label="Schedule reviews for this week">
     {% for review in week_reviews %}
-      <a href="{{ review.resume_url }}">Continue review · {{ review.target.name }} · {{ review.review_plays.0.occurrence.display_label }} · {{ review.review_plays|length }} showing{{ review.review_plays|length|pluralize }}</a>
+      <a href="{{ review.resume_url }}">Resume review · {{ review.target.name }} · {{ review.review_plays.0.occurrence.display_label }} · {{ review.review_plays|length }} showing{{ review.review_plays|length|pluralize }}</a>
     {% endfor %}
   </section>
 {% endif %}
@@ -32,24 +24,22 @@
 <div class="calendar-grid week-grid">
   {% for column in week_columns %}
     <section>
-      <h2>{{ column.date|date:'D M j' }}</h2>
+      <h2><a href="{% url 'schedule' %}?mode=day&amp;date={{ column.date|date:'Y-m-d' }}&amp;view={{ view_mode }}">{{ column.date|date:'D M j' }}</a></h2>
       {% for item in column.items %}
         {% if item.kind == 'occurrence' %}
-          {% with o=item.occurrence %}<article class="week-block scheduled-block">
+          {% with o=item.occurrence %}<article class="week-block scheduled-block" id="play-{{ o.pk }}-{{ column.date|date:'Ymd' }}" tabindex="-1">
             <span class="week-block-time">{% if item.start|date:'Hi' == '0000' and item.end|date:'Hi' == '0000' %}All day{% else %}{{ item.start|date:'g:i a' }} - {{ item.end|date:'g:i a' }}{% endif %}</span>
             <strong>{{ o.display_label }}</strong>
             <span><span class="schedule-context">{{ o.schedule_context }}</span> {{ o.get_item_type_display }}</span>
-            {% for state in o.video_states %}<span class="small">{{ state }}</span>
-            {% empty %}
-              <span class="small">{% if o.readiness.complete %}{{ o.readiness.label }}{% elif o.asset_id %}Video selected · preparation unconfirmed{% elif o.episode_id %}Choose a video{% else %}{{ o.readiness.label }}{% endif %}</span>
-            {% endfor %}
-            <a href="{% url 'occurrence-workbench' o.pk %}">Review item</a>
+            <span class="small">{% include "play_status.html" with play=o %}</span>
+            <a href="{% url 'occurrence-workbench' o.pk %}?origin=week&amp;date={{ column.date|date:'Y-m-d' }}&amp;view=schedule">Review item</a>
           </article>{% endwith %}
         {% else %}
-          <article class="capacity-block {{ item.status }}">
+          <article class="capacity-block {{ item.status }}"{% if item.item %} id="play-{{ item.item.pk }}-{{ column.date|date:'Ymd' }}" tabindex="-1"{% endif %}>
             <strong>{{ item.label }}</strong>
             {% if item.show_label %}<span class="capacity-show">{{ item.show_label }}</span>{% endif %}
             <span class="week-block-time">{% if item.start|date:'Hi' == '0000' and item.end|date:'Hi' == '0000' %}All day{% else %}{{ item.start|date:'g:i a' }} - {{ item.end|date:'g:i a' }}{% endif %}</span>
+            {% include "reservation_action.html" %}
           </article>
         {% endif %}
       {% empty %}

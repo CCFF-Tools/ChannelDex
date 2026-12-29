@@ -1,10 +1,10 @@
 {% extends "base.html" %}
-{% block page_title %}{% if focused_batch %}Review selected schedule changes{% else %}Schedule delivery{% endif %} · ChannelDex{% endblock %}
+{% block page_title %}{% if focused_batch.approval_2_status == 'approved' %}Schedule delivery{% else %}Review for approval{% endif %} · ChannelDex{% endblock %}
 {% block content %}
 <div class="schedule-review">
   <div class="page-heading">
     <p class="eyebrow">Schedule</p>
-    <h1>{% if focused_batch %}Review selected schedule changes{% else %}Review pending schedule changes{% endif %}</h1>
+    <h1>{% if focused_batch and focused_batch.approval_2_status == 'approved' %}Schedule delivery{% else %}Review for approval{% endif %}</h1>
     {% if focused_batch %}
       <a href="{% url 'work' %}">Back to Work</a> · {% if publication_cards.0.first_date %}<a href="{% url 'schedule' %}?date={{ publication_cards.0.first_date|date:'Y-m-d' }}&amp;view=schedule">View scheduled showings</a> · {% endif %}<a href="{% url 'schedule-publish' %}">All schedule reviews</a>
     {% else %}
@@ -32,16 +32,16 @@
       <input type="hidden" name="reconciliation_mode" value="preserve">
       <p class="helptext">Other device entries will stay in place.</p>
       {% if not targets %}<a href="{% url 'device-list' %}">Set up a playback device</a>
-      {% elif publication_form.occurrences.field.queryset %}<button class="primary" type="submit">Review selected changes</button>{% endif %}
+      {% elif publication_form.occurrences.field.queryset %}<button class="primary" type="submit">Review for approval</button>{% endif %}
     </form>
     {% if publication_cards %}
       <h2>Saved reviews</h2>
       {% for card in publication_cards %}{% with batch=card.batch %}
         <article class="list-card" id="publication-{{ batch.pk }}">
           <h3>{{ batch.target }} · {{ batch.created_at|date:'M j, Y g:i a' }}</h3>
-          <p>{{ card.selected_plays|length }} play{{ card.selected_plays|length|pluralize }} · {{ batch.get_status_display }}</p>
+          <p>{{ card.selected_plays.0.occurrence.display_label }} · {{ card.selected_plays.0.occurrence.starts_at|date:"M j, g:i a" }} · {{ card.selected_plays|length }} play{{ card.selected_plays|length|pluralize }} · {{ batch.get_status_display }}</p>
           {% if batch.guided_delivery %}<a href="{% url 'schedule-publish' %}?guided={{ batch.guided_delivery.pk }}">Continue saved delivery</a>
-          {% else %}<a href="{% url 'schedule-publish' %}?batch={{ batch.pk }}#publication-{{ batch.pk }}">Open review</a>{% endif %}
+          {% else %}<a href="{% url 'schedule-publish' %}?batch={{ batch.pk }}#publication-{{ batch.pk }}">Resume review</a>{% endif %}
         </article>
       {% endwith %}{% endfor %}
     {% endif %}
@@ -78,9 +78,9 @@
           <p><strong>{% if step == 'done' or step == 'cancelled' or step == 'refresh' or step == 'blocked' and card.readiness.running %}Status{% else %}Next action:{% endif %}</strong> {{ card.next_action }}</p>
           {% for choice in card.readiness.waiting %}
             <p>{{ choice.assignment.episode.title }} · {{ choice.asset.file_name }}
-              {% if choice.current_job %} · <span data-preparation="{{ choice.current_job.pk }}">{% if choice.running %}{{ choice.current_job.get_execution_status_display }}{% else %}Needs attention{% endif %}</span> · <a href="{% url 'media-queue' %}?batch={{ choice.current_job.batch_id }}#item-{{ choice.current_job.pk }}">{% if choice.running %}View media job{% else %}Check preparation{% endif %}</a>
-              {% elif not card.device_configured %}<a href="{% url 'device-settings' batch.target_id %}">Set up the playback device</a>
-              {% else %}<a href="{% url 'connected-intake' %}?asset={{ choice.asset_id }}&amp;target={{ batch.target_id }}">Prepare video</a>{% endif %}
+              · <span{% if choice.current_job %} data-preparation="{{ choice.current_job.pk }}"{% endif %}>{{ choice.video.label }}</span>
+              {% if choice.video.reason %} · {{ choice.video.reason }}{% endif %}
+              <a href="{{ choice.video.url }}">{{ choice.video.action }}</a>
             </p>
           {% endfor %}
           {% for issue in card.issues %}
@@ -129,8 +129,7 @@
                 <button class="primary" name="action" value="activate_publication">Activate reviewed schedule</button>
               {% elif step == 'observe' %}
                 <input type="hidden" name="expected_hash" value="{{ card.operation.artifact.content_hash }}">
-                <label>Independent device evidence (local JSON file) <input name="evidence_file" required></label>
-                <label><input type="checkbox" name="confirm_observation" required> I verified that this device activated this exact file.</label>
+                {% include "activation_evidence_fields.html" with operation=card.operation %}
                 <button class="primary" name="action" value="observe_publication">Record device confirmation</button>
               {% endif %}
             </form>

@@ -97,3 +97,72 @@ label{font-family:'IBM Plex Sans',system-ui,sans-serif}
 .media-editor .schedule-choice label{margin-bottom:.35rem}
 .media-editor .advanced{margin-block:1rem}
 @media(max-width:44rem){.work-heading,.daily-work .action-item{grid-template-columns:minmax(0,1fr)}.daily-work .item-actions{justify-items:start}}
+
+/* Keep setup next to the file it belongs to. */
+.inline-setup { margin: 0 0 1rem; }
+.inline-setup[open] { border-inline-start: .2rem solid var(--brand); padding-inline-start: 1rem; }
+.inline-setup[open] summary { margin-bottom: .8rem; }
+.media-editor .link-action { padding: .25rem; color: var(--brand); text-decoration: underline; border: 0; background: transparent; }
+.media-editor [data-file-row] { scroll-margin-top: 4rem; }
+.media-editor input[type=radio] { accent-color: var(--brand); }
+
+/* Keep the current channel, activity and date visible without a second toolbar. */
+body{font-size:1rem}
+main{margin-top:1.25rem}
+.app-header,.workspace-strip{padding:.45rem max(1.25rem,calc((100% - 1080px)/2));gap:.5rem;flex-wrap:wrap}
+.primary-nav{flex:1 1 auto;align-items:center}
+.primary-nav .brand{padding:.25rem 0;margin-right:.8rem}
+.primary-nav .brand-lockup{width:10.5rem;min-width:0}
+.utility-link+.utility-link{margin-left:0}
+.workspace-strip,.week-heading,.week-layers{display:flex;align-items:center;flex-wrap:wrap;justify-content:space-between}
+.workspace-strip{background:var(--soft-blue);border-bottom:1px solid var(--line)}
+.workspace-strip :is(.channel-selector,.queue-summary){background:none;border:0;padding:0;min-width:0;max-width:100%}
+.channel-selector form{flex-wrap:wrap;max-width:100%}
+.channel-selector select{min-width:0;max-width:100%;font-family:inherit}
+.queue-badge{font-weight:600}
+.queue-summary .queue-state[data-queue-state=fresh]{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+.schedule-toolbar{gap:.75rem;margin-bottom:1rem}
+.schedule-modes{padding:.2rem;gap:.1rem}
+.schedule-modes a{padding:.4rem .65rem}
+.schedule-workflow-actions{gap:.6rem 1rem}
+.week-heading{gap:.5rem 1rem;margin-bottom:.85rem}
+.date-nav{margin:0;padding:.3rem 0;gap:.75rem}
+.date-nav h1{font-size:1.5rem;margin:0}
+.week-layers{justify-content:flex-start;gap:.5rem}
+.week-layers a{border-bottom:.2rem solid transparent;text-decoration:none;font-weight:600;padding:.55rem}
+.week-layers a[aria-current=page]{border-color:var(--brand);color:var(--ink)}
+.week-layers a:hover,.week-block a:hover{text-decoration:underline}
+.week-reviews{display:flex;flex-direction:column;gap:.5rem;margin:.75rem 0}
+.week-grid h2{font-size:1.05rem}
+.week-grid article,.work-heading,.media-editor,.media-editor summary,.media-editor :is(fieldset,details,label,select),.list-card>*{min-width:0;overflow-wrap:anywhere}
+.week-grid a,.capacity-row a{display:inline-block;padding-block:.25rem}
+.discard-draft{margin-top:1.5rem}
+.discard-draft summary{cursor:pointer;color:var(--danger)}
+.media-filter-grid label,.media-filter-grid :is(select,input){font-family:inherit}
+.media-filter-grid :is(select,input){font-weight:400}
+.media-filter-grid :is(input,select,button){height:auto;min-height:2.75rem;line-height:1.4}
+.media-editor input[type=radio],.media-option input[type=radio]{width:1.1rem;height:1.1rem;min-width:1.1rem;min-height:1.1rem;padding:0}
+:focus-visible{outline:3px solid #085bbb;outline-offset:3px;box-shadow:0 0 0 3px white}
+[id]:target{scroll-margin-top:1rem}
+article:target{outline:2px solid var(--brand);outline-offset:2px}
+@media(max-width:55rem){
+  .primary-nav .brand-lockup{display:none}
+  .primary-nav .brand-compact{display:block;width:2.25rem;height:auto}
+  .primary-nav .brand{margin-right:0}
+  .primary-nav a{padding:.4rem .45rem}
+  .primary-nav .utility-link{margin-left:0}
+  main{margin-top:1rem}
+  main,.app-header,.workspace-strip{padding-inline:1rem}
+  .schedule-toolbar,.week-heading{align-items:flex-start;flex-direction:column}
+  .queue-summary,.queue-badge{gap:.35rem}
+  .capacity-row{flex-wrap:wrap}
+}
+@media(max-width:35rem){
+  .date-nav h1{order:-1;flex-basis:100%}
+  .schedule-workflow-actions{gap:.5rem 1rem}
+  .schedule-modes a,.week-layers a{padding:.4rem}
+  .queue-badge{padding:.2rem .45rem}
+  .week-grid article{padding:.7rem}
+}
+
+.workspace-strip[hidden],.queue-summary[hidden]{display:none}

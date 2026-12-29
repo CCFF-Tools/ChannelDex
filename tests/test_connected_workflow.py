@@ -168,8 +168,15 @@ class ConnectedWorkflowTests(TestCase):
 
     def test_show_context_prefills_the_media_intake(self):
         response = Client().get(f"/intake/?show={self.show.pk}")
-        self.assertContains(response, f'value="{self.show.pk}" selected')
-        self.assertContains(response, f'value="{self.target.pk}" selected')
+        self.assertContains(response, f'name="show" value="{self.show.pk}"')
+        self.assertContains(response, self.show.title)
+        self.assertNotContains(response, 'name="target"')
+        source = Path(self.data_dir.name) / "first-episode.mp4"
+        source.write_bytes(b"synthetic video")
+        draft = self.client.post("/intake/", {"show": self.show.pk, "paths": str(source)}, follow=True)
+        self.assertContains(draft, f'value="{self.show.pk}" selected>{self.show.title}')
+        self.assertContains(draft, "Prepare later")
+        self.assertNotContains(draft, f'value="{self.target.pk}" selected>{self.target.name}')
 
     def test_review_with_missing_active_premiere_slot_returns_validation_page(self):
         candidate_date = self._first_monday()

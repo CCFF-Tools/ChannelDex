@@ -1,4 +1,6 @@
 from datetime import datetime, timedelta, date
+from urllib.parse import urlencode
+from django.urls import reverse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from django.contrib import messages
 from django.db import IntegrityError, transaction, connection
@@ -23,7 +25,9 @@ from .forms import OccurrenceForm, StationForm, CarryForwardSettingsForm, Device
 from .models import Episode, EpisodeWorkflowMilestone, Occurrence, Show, Station, Device, Producer, MediaAsset, Delivery, RecurrenceSlot, WeeklyEpisodeAssignment, Preparation, AssetPreparation, AssetTargetTransfer, OccurrenceProgramming, UploadedOccurrenceCoverage, UploadedScheduleRevision, AiringEvidence, AuditEvent, UltraNexusTargetSettings, PreparationBatch, PreparationBatchItem, PreparationJob, SchedulePublicationBatch, ScheduleDeliveryOperation, OccurrenceRevisionSelection, ResearchGate, TransferAttempt, PublicationJob
 from .media_queue import begin_relink_review, confirm_relink_review, relink_review_result, effective_preparation_status
 from .models import MediaRelinkReview
-from .services import schedule_alerts, audit, materialize_assignment, ensure_carry_forward_week, next_premiere_date, suggested_pending_episode, confirm_preparation_fact, create_upload_snapshot, revise_airing, sign_upload_preview, load_upload_preview, commit_upload_preview, preparation_readiness, calendar_capacity, pending_episode_reason, pending_episode_sort_key
+from .intake_setup import device_origin
+from .video_status import for_assets, set_play_status
+from .services import has_upcoming_premiere, schedule_alerts, audit, materialize_assignment, ensure_carry_forward_week, next_premiere_date, suggested_pending_episode, confirm_preparation_fact, create_upload_snapshot, revise_airing, sign_upload_preview, load_upload_preview, commit_upload_preview, preparation_readiness, calendar_capacity, pending_episode_reason, pending_episode_sort_key
 from .schedule_changes import (
     sign_cycle_review, load_cycle_review, commit_cycle_review,
     sign_recurring_review, load_recurring_review, commit_recurring_review,
@@ -176,12 +180,12 @@ def _coarse_capacity_blocks(day_capacity):
     for interval in day_capacity.get("intervals", []):
         status = "available" if interval["status"] == "available" else "reserved"
         show_label = interval.get("show_label")
-        same_reservation = not blocks or status == "available" or blocks[-1].get("show_label") == show_label
+        same_reservation = not blocks or status == "available" or (blocks[-1].get("show_label") == show_label and blocks[-1].get("item") == interval.get("item") and blocks[-1].get("choice_date") == interval.get("choice_date"))
         if blocks and blocks[-1]["status"] == status and blocks[-1]["end"] == interval["start"] and same_reservation:
             blocks[-1]["end"] = interval["end"]
             continue
         blocks.append({
-            "kind": "capacity",
+            **interval, "kind": "capacity",
             "start": interval["start"],
             "end": interval["end"],
             "status": status,
@@ -271,10 +275,19 @@ def dashboard(request):
     return render(request, "dashboard.html", {"station": station, "occurrences": occurrences, "reserved_intervals": reserved_intervals, "selected_date": selected, "previous_date": selected - timedelta(days=1), "next_date": selected + timedelta(days=1), "covered_count": len(covered_ids), "remaining_count": len(occurrences) - len(covered_ids), "alerts": _alerts(occurrences), **build_daily_work(station, selected)})
 
 
+def _calendar_days(request):
+    try:
+        return min(max(int(request.GET.get("days", "7")), 1), 31)
+    except ValueError:
+        return 7
+
+
 def occurrence_workbench(request, pk):
     from .publication_workspace import pending_reviews
     station = resolve_active_station(request)
     occurrence = get_object_or_404(Occurrence.objects.select_related("station", "show", "episode", "asset", "weekly_assignment", "recurrence_slot", "preparation"), pk=pk, station=station)
+    set_play_status(station, [occurrence])
+    occurrence.readiness = preparation_readiness(occurrence)
     occurrence.reviews = pending_reviews(station, [occurrence]).get(pk, {}).values()
     preparation = getattr(occurrence, "preparation", None)
     asset_preparation = getattr(occurrence.asset, "preparation_record", None) if occurrence.asset_id else None
@@ -286,7 +299,23 @@ def occurrence_workbench(request, pk):
     stale_uploads = [item for item in coverage if item not in uploads]
     evidence = AiringEvidence.objects.filter(occurrence=occurrence).order_by("-aired_at", "-pk")
     activity = AuditEvent.objects.filter(entity="Occurrence", entity_id=occurrence.pk).order_by("-occurred_at")
-    return render(request, "occurrence_workbench.html", {"occurrence": occurrence, "preparation": preparation, "asset_preparation": asset_preparation, "transfers": transfers, "legacy_preparation": legacy_preparation, "programming": programming, "uploads": uploads, "stale_uploads": stale_uploads, "evidence": evidence, "activity": activity, "readiness": preparation_readiness(occurrence), "selected_date": _station_local_date(occurrence.starts_at, station)})
+    origin = request.GET.get("origin")
+    mode = origin if origin in ("day", "agenda", "week") else "week"
+    focus = _station_local_date(occurrence.starts_at, station)
+    if origin in ("day", "agenda", "week") and request.GET.get("date"):
+        try:
+            focus = date.fromisoformat(request.GET["date"])
+        except ValueError:
+            pass
+    view = "capacity" if request.GET.get("view") == "capacity" else "schedule"
+    params = {"mode": mode, "date": focus, "view": view}
+    if mode == "agenda":
+        params["days"] = _calendar_days(request)
+    elif mode == "day":
+        params.update({key: request.GET[key] for key in ("show_type", "capacity") if request.GET.get(key)})
+    back = reverse("schedule") + "?" + urlencode(params)
+    back += f"#play-{occurrence.pk}" + (f"-{focus:%Y%m%d}" if mode == "week" else "")
+    return render(request, "occurrence_workbench.html", {"back_url": back, "occurrence": occurrence, "preparation": preparation, "asset_preparation": asset_preparation, "transfers": transfers, "legacy_preparation": legacy_preparation, "programming": programming, "uploads": uploads, "stale_uploads": stale_uploads, "evidence": evidence, "activity": activity, "readiness": occurrence.readiness, "selected_date": _station_local_date(occurrence.starts_at, station)})
 
 
 def settings_view(request):
@@ -361,7 +390,7 @@ def device_settings(request, pk):
     current = UltraNexusTargetSettings.objects.filter(target=target, is_current=True).first()
     plugin_manifest = plugin_manifest_path(django_settings.DATA_DIR)
     def page_context(form, **extra):
-        return {"target": target, "form": form, "current": current,
+        return {**device_origin(request, target.station), "target": target, "form": form, "current": current,
                 "ame_bridge_root": bridge_root(django_settings.DATA_DIR),
                 "ame_plugin_manifest": plugin_manifest, **extra}
     initial = {}
@@ -503,7 +532,8 @@ def device_settings(request, pk):
                 except (ValueError, CapabilityError, OSError, subprocess.CalledProcessError):
                     pass
             messages.success(request, "Station device settings saved. Qualification remains explicit and versioned.")
-            return redirect("device-settings", pk=target.pk)
+            origin = device_origin(request, target.station)
+            return redirect(origin["draft_url"]) if origin else redirect("device-settings", pk=target.pk)
     else:
         form = UltraNexusSettingsForm(initial=initial)
     return render(request, "device_settings.html", page_context(form))
@@ -886,7 +916,7 @@ def _automation_context(request, *, form_p=None, form_s=None):
                                  starts_at__lt=datetime.combine(following_week, datetime.min.time(), zone))
         picker.fields["occurrences"].queryset = plays
         if not picker.is_bound:
-            if target_id and target:
+            if target and (target_id or targets.count() == 1):
                 picker.initial["target"] = target.pk
             selected_play = safe_pk(request.GET.get("play"))
             if selected_play and plays.filter(pk=selected_play).exists():
@@ -1008,9 +1038,17 @@ def automation_dashboard(request):
                     requested_activation_at=form.cleaned_data["requested_activation_at"],
                 )
                 with transaction.atomic():
+                    Device.objects.select_for_update().get(pk=batch.target_id, station=station)
+                    chosen = list(form.cleaned_data["occurrences"].select_for_update())
+                    if (batch.workflow_mode == "selected_changes" and batch.reconciliation_mode == "preserve"
+                            and not request.POST.get("advanced")):
+                        from .publication_workspace import matching_open_review
+                        existing = matching_open_review(station, batch.target, chosen)
+                        if existing:
+                            return review_redirect(existing)
                     batch.full_clean()
                     batch.save()
-                    for occurrence in form.cleaned_data["occurrences"]:
+                    for occurrence in chosen:
                         OccurrenceRevisionSelection.objects.create(
                             publication_batch=batch, occurrence=occurrence, occurrence_revision=occurrence.revision,
                         )
@@ -1108,7 +1146,7 @@ def automation_dashboard(request):
             if result["blockers"]:
                 messages.error(request, "Approval could not be recorded. Check the current review and its next step.")
             else:
-                messages.success(request, "Schedule changes approved.")
+                messages.success(request, "Schedule changes approved. Nothing has been sent or activated.")
             return review_redirect(batch)
         if action == "compare_schedule":
             from .automation import comparison_key
@@ -1227,14 +1265,18 @@ def automation_dashboard(request):
                     messages.error(request, "Activation could not be confirmed. Check the delivery details and device evidence.")
             return review_redirect(batch)
         if action == "observe_publication":
+            from .publication_delivery import ActivationObservationError
+
             if request.POST.get("confirm_observation") != "on":
-                messages.error(request, "Confirm independent activation evidence for a specific operation.")
+                messages.error(request, "Review the selected evidence and confirm that this exact schedule was active before recording it.")
             elif request.POST.get("expected_hash", "").lower() != operation.artifact.content_hash:
-                messages.error(request, "Observed candidate hash does not match the activation.")
+                messages.error(request, "The reviewed schedule changed. Check the current delivery and choose evidence for its exact BIN.")
             else:
                 try:
                     observe_activation(operation.pk, evidence_file=request.POST.get("evidence_file", ""))
                     messages.success(request, "Independent device confirmation and uploaded schedule coverage recorded.")
+                except ActivationObservationError as exc:
+                    messages.error(request, str(exc))
                 except (ValueError, ValidationError, UltraNexusError, OSError):
                     messages.error(request, "Activation evidence was not accepted; review the operation.")
             return review_redirect(batch)
@@ -1261,7 +1303,7 @@ def device_list(request):
     devices = Device.objects.filter(station=station).select_related("station").prefetch_related(
         Prefetch("ultranexus_settings", queryset=UltraNexusTargetSettings.objects.filter(is_current=True), to_attr="current_connections")
     ).order_by("name")
-    return render(request, "device_list.html", {"devices": devices, "station": station})
+    return render(request, "device_list.html", {"devices": devices, "station": station, **device_origin(request, station)})
 
 
 def device_edit(request, pk):
@@ -1406,7 +1448,6 @@ def show_detail(request, show_id):
         ),
         pk=show_id, station=station,
     )
-    pending = _pending_queue(show)
     episodes = sorted(
         list(show.episodes.filter(archived_at__isnull=True).prefetch_related(
             "deliveries", "workflow_milestones", "assets__preparation_record",
@@ -1417,7 +1458,7 @@ def show_detail(request, show_id):
     )
     for episode in episodes:
         episode.queue_reason = pending_episode_reason(episode) if episode.status == "pending" else ""
-    pending = [episode for episode in episodes if episode.status == "pending"]
+    pending = sorted((item for item in episodes if item.status == "pending"), key=pending_episode_sort_key)
     projection = project_episode_schedule(show, timezone.localdate(), timezone.localdate() + timedelta(days=max(366, len(episodes) * 8)))
     all_future = sorted((item for item in show.occurrences.all() if item.status == 'planned' and item.starts_at >= timezone.now()), key=lambda item: (item.starts_at, item.pk))
     for episode in episodes:
@@ -1434,7 +1475,10 @@ def show_detail(request, show_id):
         [item for item in show.occurrences.all() if item.starts_at < now],
         key=lambda item: (item.starts_at, item.pk), reverse=True,
     )[:100]
+    from .premiere_planning import premiere_candidates
+    next_open = next((item["date"] for item in premiere_candidates(show) if not item["occupied"]), None)
     return render(request, "show_detail.html", {"show": show, "pending": pending, "episodes": episodes,
+        "next_open": next_open, "next_eligible": suggested_pending_episode(show, next_open),
         "upcoming_occurrences": upcoming, "past_occurrences": past})
 
 
@@ -1507,13 +1551,19 @@ def episode_detail(request, pk):
     today = timezone.localdate(timezone=ZoneInfo(station.timezone))
     projection = project_episode_schedule(episode.show, today, today + timedelta(days=max(366, episode.show.episodes.count() * 8)))
     episode_future = list(episode.occurrences.filter(status="planned", starts_at__gte=timezone.now()).select_related("station", "weekly_assignment").order_by("starts_at", "pk"))
-    from .publication_workspace import occurrence_publication_state
+    from .publication_workspace import occurrence_publication_state, pending_reviews
+    episode_reviews = {batch.pk: batch for by_target in pending_reviews(station, episode_future).values()
+                       for batch in by_target.values()}
+    states = for_assets(station, episode.assets.all())
+    for asset in episode.assets.all():
+        asset.video_states = states[asset.pk]
     for occurrence in episode_future:
         occurrence.publication_label = occurrence_publication_state(occurrence)
     next_premiere = next((item for item in episode_future if item.schedule_role == "premiere"), None)
     next_play = episode_future[0] if episode_future else None
     cycles = {item.weekly_assignment_id: item.weekly_assignment for item in episode_future if item.weekly_assignment_id}
-    return render(request, "episode_detail.html", {"episode": episode, "episode_future": episode_future,
+    return render(request, "episode_detail.html", {"episode": episode,
+        "needs_time": not has_upcoming_premiere(episode.show), "episode_future": episode_future, "episode_reviews": episode_reviews.values(),
         "past_plays": episode.occurrences.exclude(pk__in=[item.pk for item in episode_future]).order_by("-starts_at"),
         "cycles": cycles.values(), "next_premiere": next_premiere, "next_play": next_play,
         "schedule_suggestions": [item for item in projection["suggestions"] if item["episode"] and item["episode"].pk == episode.pk]})
@@ -1565,17 +1615,24 @@ def media_library(request):
         if use.asset_id:
             next_by_asset.setdefault(use.asset_id, next_use)
     rows = []
+    booked = set(WeeklyEpisodeAssignment.objects.filter(show__station=station, selection_type="premiere")
+                 .values_list("episode_id", flat=True))
     def prepare_asset(asset):
         asset.next_planned_use = next_by_asset.get(asset.pk)
         asset.available = bool(asset.local_path and Path(asset.local_path).is_file())
-        asset_items = [item for item in asset.preparation_batch_items.all()
-                       if not item.batch.removed_from_list and item.batch.target.station_id == station.pk]
+        asset_items = list({item.batch.target_id: item for item in
+                            sorted(asset.preparation_batch_items.all(), key=lambda item: item.pk)
+                            if not item.batch.removed_from_list and item.batch.target.station_id == station.pk
+                            and item.batch.status not in ("draft", "cancelled", "in_progress")}.values())
         for item in asset_items:
             item.effective_state, item.effective_blocker = effective_preparation_status(item)
         asset.latest_item = max(asset_items, key=lambda item: item.pk) if asset_items else None
         asset.ready_targets = [binding.target for binding in asset.ultranexus_bindings.all()
             if binding.target.station_id == station.pk and binding.binding_type == "encoded"
             and schedule_ready_binding(asset, binding.target)]
+        for item in asset_items:
+            if item.batch.target in asset.ready_targets:
+                item.effective_state = "ready"
         asset.attention_items = [item for item in asset_items if item.effective_state in {"failed", "blocked"}]
         asset.readiness = "attention" if asset.attention_items else "ready" if asset.ready_targets else "catalogued"
         return asset, asset_items
@@ -1599,7 +1656,7 @@ def media_library(request):
             projections[episode.show_id] = project_episode_schedule(episode.show, today, today + timedelta(days=max(366, episode.show.episodes.count() * 8)))
         suggestion = next((item for item in projections[episode.show_id]["suggestions"]
                            if item["episode"].pk == episode.pk and item["slot"].is_premiere), None)
-        rows.append({"episode": episode, "assets": assets, "items": items,
+        rows.append({"episode": episode, "booked": episode.pk in booked, "assets": assets, "items": items,
                      "available": available, "prepared": prepared, "readiness": state,
                      "next_premiere": premiere_by_episode.get(episode.pk), "suggested_premiere": suggestion,
                      "next_planned_use": next_by_episode.get(episode.pk)})
@@ -1608,16 +1665,19 @@ def media_library(request):
     ).order_by("file_name", "pk") if station else MediaAsset.objects.none()
     if query:
         standalone = standalone.filter(Q(file_name__icontains=query) | Q(legacy_label__icontains=query))
+    from .reusable_intake import has_file_reference
+
     standalone_assets = []
     for asset in standalone:
         asset, _items = prepare_asset(asset)
+        asset.has_file_reference = has_file_reference(asset)
         if readiness == "ready" and asset.readiness != "ready":
             continue
         if readiness == "attention" and asset.readiness != "attention":
             continue
         if readiness == "pending" and asset.readiness != "catalogued":
             continue
-        if readiness == "missing":
+        if readiness == "missing" and asset.has_file_reference:
             continue
         if readiness == "available" and not asset.available:
             continue
@@ -1688,7 +1748,8 @@ def occurrence_create(request):
     if request.GET.get("date"):
         try:
             selected_day = date.fromisoformat(request.GET["date"])
-            initial["starts_at"] = datetime.combine(selected_day, datetime.min.time(), ZoneInfo(station.timezone))
+            start = datetime.strptime(request.GET.get("time", "00:00"), "%H:%M").time()
+            initial["starts_at"] = datetime.combine(selected_day, start, ZoneInfo(station.timezone))
         except ValueError:
             return HttpResponseBadRequest("Invalid schedule date")
     form = OccurrenceForm(request.POST or None, station=station, initial=initial, instance=Occurrence(station=station))
@@ -1696,8 +1757,33 @@ def occurrence_create(request):
         occurrence = form.save(commit=False); occurrence.station = station
         occurrence.full_clean(); occurrence.save(skip_revision=True)
         audit("create", "Occurrence", occurrence, "Schedule plan created")
-        messages.success(request, "Occurrence created."); return redirect("occurrence-workbench", pk=occurrence.pk)
-    return render(request, "occurrence_form.html", {"form": form, "title": "Add to schedule"})
+        messages.success(request, f"{occurrence.display_label} added to the schedule.")
+        if request.GET.get("origin") in {"day", "week", "agenda", "reusable"}:
+            day = _station_local_date(occurrence.starts_at, station)
+            mode = "day" if request.GET["origin"] == "day" else "agenda" if request.GET["origin"] == "agenda" else "week"
+            anchor = f"play-{occurrence.pk}" + (f"-{day:%Y%m%d}" if mode == "week" else "")
+            query = urlencode({"mode": mode, "date": day, "view": "schedule"})
+            if mode == "agenda":
+                query += f"&days={_calendar_days(request)}"
+            return redirect(f"{reverse('schedule')}?{query}#{anchor}")
+        return redirect("occurrence-workbench", pk=occurrence.pk)
+    cancel_url = reverse("schedule")
+    if request.GET.get("origin") == "reusable" and asset and not asset.episode_id:
+        filters = {k: request.GET[k] for k in ("q", "readiness", "show", "archived") if request.GET.get(k)}
+        cancel_url = reverse("library") + "?" + urlencode({"view": "reusable", **filters}) + f"#asset-{asset.pk}"
+    elif request.GET.get("date"):
+        mode = request.GET.get("origin")
+        if mode not in {"day", "agenda", "week", "recurring"}:
+            mode = "week"
+        view = "schedule" if request.GET.get("view") == "schedule" else "capacity"
+        params = {"mode": mode, "date": selected_day, "view": view}
+        if mode in ("agenda", "recurring"):
+            params["days"] = _calendar_days(request)
+        if mode == "day":
+            params.update({key: request.GET[key] for key in ("show_type", "capacity") if request.GET.get(key)})
+        cancel_url += "?" + urlencode(params)
+    return render(request, "occurrence_form.html", {"form": form, "title": "Add to schedule",
+                                                     "cancel_url": cancel_url})
 
 def occurrence_edit(request, pk):
     occurrence = get_object_or_404(Occurrence, pk=pk, station=resolve_active_station(request))
@@ -1764,6 +1850,8 @@ def _crud(request, model, form_class, title, pk=None, initial=None, extra_contex
             form.save_m2m()
         audit("update" if pk else "create", model.__name__, obj, title)
         messages.success(request, f"{title} saved.")
+        if isinstance(obj, Device) and (origin := device_origin(request, station)):
+            return redirect(f"/settings/devices/{obj.pk}/{origin['draft_query']}")
         if isinstance(obj, Show): return redirect("show-detail", show_id=obj.pk)
         if isinstance(obj, MediaAsset):
             if extra_context and extra_context.get("work_url"):
@@ -1785,6 +1873,8 @@ def _crud(request, model, form_class, title, pk=None, initial=None, extra_contex
     cancel_url = next_url if next_url.startswith("/") and not next_url.startswith("//") else None
     context = {"form": form, "title": title, "intro": intros.get(title),
                "submit_label": "Save changes" if pk else "Add", "cancel_url": cancel_url}
+    if model is Device and (origin := device_origin(request, station)):
+        context["cancel_url"] = origin["draft_url"]
     context.update(extra_context or {})
     return render(request, "simple_form.html", context)
 def setup_station(request):
@@ -2070,7 +2160,12 @@ def slot_create(request):
     if not station:
         return HttpResponseBadRequest("Create a station first")
     show = Show.objects.filter(pk=request.GET.get("show"), station=station).first()
-    initial = {"show": show.pk} if show else None
+    episode_key = request.GET.get("episode", "")
+    episode = (show.episodes.filter(pk=episode_key, archived_at=None, status="pending").first()
+               if show and episode_key.isascii() and episode_key.isdigit() and len(episode_key) <= 18 else None)
+    initial = {"show": show.pk, "is_premiere": not has_upcoming_premiere(show)} if show else None
+    if initial and initial["is_premiere"] and show.slots.filter(is_premiere=True).exists():
+        initial["active_from"] = timezone.localdate(timezone=ZoneInfo(station.timezone))
     form = SlotForm(request.POST or None, station=station, show=show, initial=initial)
     if request.method == "POST" and form.is_valid():
         obj = form.save(commit=False); obj.station = station
@@ -2082,8 +2177,12 @@ def slot_create(request):
         obj.full_clean(); obj.save()
         audit("create", "RecurrenceSlot", obj, "Create recurrence slot")
         messages.success(request, "Weekly time slot added.")
+        if episode and episode.show_id == obj.show_id:
+            return redirect("episode-detail", pk=episode.pk)
         return redirect("show-slot-manager", show_id=obj.show_id)
-    return render(request, "simple_form.html", {"form": form, "title": "Add weekly time slot", "advanced_fields": True, "hide_duration": bool(show and show.slot_duration_seconds), "intro": "Add one weekly air time. Mark exactly one active time as the new-episode premiere slot; the other times are replays."})
+    return render(request, "simple_form.html", {"form": form, "title": "Add weekly time slot",
+        "cancel_url": reverse("episode-detail", args=[episode.pk]) if episode else reverse("schedule"),
+        "advanced_fields": True, "hide_duration": bool(show and show.slot_duration_seconds), "intro": "Add one weekly air time. Mark exactly one active time as the new-episode premiere slot; the other times are replays."})
 
 def slot_edit(request, pk):
     station = resolve_active_station(request)
@@ -2248,7 +2347,7 @@ def assignment_create(request):
         if selected_show:
             initial["show"] = selected_show.pk
             initial["premiere_date"] = next_premiere_date(selected_show)
-            suggestion = suggested_pending_episode(selected_show)
+            suggestion = suggested_pending_episode(selected_show, initial["premiere_date"])
             if suggestion:
                 initial["episode"] = suggestion.pk
     if station and request.GET.get("episode"):
@@ -2481,22 +2580,27 @@ def day_view(request):
     if show_type:
         qs = [item for item in qs if item.show and item.show.show_type == show_type]
     occurrences = list(qs)
+    set_play_status(station, occurrences)
     for item in occurrences: item.readiness = preparation_readiness(item)
     total_seconds = int((end.astimezone(utc) - start.astimezone(utc)).total_seconds())
     capacity = calendar_capacity(station, selected)[0] if station else {"intervals": []}
+    if station:
+        from .week_review import link_reservations
+        link_reservations(station, [capacity])
     timeline = [{"kind": "occurrence", "starts_at": item.starts_at, "ends_at": item.ends_at, "occurrence": item} for item in occurrences]
-    timeline += [{"kind": "capacity", "starts_at": interval["start"], "ends_at": interval["end"], "interval": interval} for interval in capacity.get("intervals", [])]
+    timeline += [{"kind": "capacity", "starts_at": interval["start"], "ends_at": interval["end"], "interval": interval} for interval in capacity.get("intervals", [])
+                 if not (interval["status"] == "reserved" and interval.get("item"))]
     timeline.sort(key=lambda item: (item["starts_at"], 0 if item["kind"] == "occurrence" else 1))
     return render(request, "calendar_day.html", {"title": "Day plan", "occurrences": occurrences, "timeline": timeline, "selected_date": selected, "previous_date": selected - timedelta(days=1), "next_date": selected + timedelta(days=1), "capacity": capacity, "capacity_filter": request.GET.get("capacity", "all"), "show_type_filter": show_type, "show_types": Show.SHOW_TYPES, "coverage_label": _human_duration(covered), "alerts": _alerts(occurrences)})
 
 def week_view(request):
-    from .media_queue import effective_preparation_status
     from .publication_workspace import pending_reviews
     station = resolve_active_station(request)
     try:
         selected = date.fromisoformat(request.GET.get("date", "")) if request.GET.get("date") else timezone.localdate()
     except ValueError:
         return HttpResponseBadRequest("Invalid date")
+    focus_date = selected
     selected -= timedelta(days=selected.weekday())
     if station:
         _apply_carry_forward(request, station, selected)
@@ -2519,22 +2623,11 @@ def week_view(request):
     occurrences = [item for item in occurrences if item.ends_at > start]
     reviews = pending_reviews(station, occurrences)
     week_reviews = {}
-    video_states = {}
-    if station and view_mode == "schedule":
-        jobs = PreparationBatchItem.objects.filter(
-            asset_id__in={play.asset_id for play in occurrences if play.asset_id},
-            batch__target__station=station, batch__removed_from_list=False,
-        ).exclude(batch__status__in=("draft", "cancelled")).select_related("asset", "batch__target").order_by("pk")
-        for job in jobs:
-            state, _ = effective_preparation_status(job)
-            label = {"failed": "Preparation failed", "blocked": "Check preparation",
-                     "ready": "Video ready", "queued": "Preparation queued"}.get(state, state.capitalize())
-            video_states.setdefault(job.asset_id, {})[job.batch.target_id] = f"{job.batch.target.name} · {label}"
+    if view_mode == "schedule":
+        set_play_status(station, occurrences)
     for item in occurrences:
-        if view_mode == "schedule":
-            item.video_states = list(video_states.get(item.asset_id, {}).values())
-            if not item.video_states:
-                item.readiness = preparation_readiness(item)
+        if view_mode == "schedule" and not item.video_states:
+            item.readiness = preparation_readiness(item)
         for review in reviews.get(item.pk, {}).values():
             week_reviews[review.pk] = review
     day_segments = []
@@ -2553,6 +2646,9 @@ def week_view(request):
             "kind": "occurrence", "start": segment["start"], "end": segment["end"],
             "occurrence": segment["occurrence"],
         })
+    if station and view_mode == "capacity":
+        from .week_review import link_reservations
+        link_reservations(station, capacity)
     capacity_by_day = {item["date"]: _coarse_capacity_blocks(item) for item in capacity}
     week_columns = []
     for day in days:
@@ -2569,8 +2665,8 @@ def week_view(request):
         "week_reviews": week_reviews.values(),
         "title": "Week plan", "view_mode": view_mode, "occurrences": occurrences,
         "day_segments": day_segments, "week_days": days, "week_columns": week_columns,
-        "selected_date": selected, "previous_week": selected - timedelta(days=7),
-        "next_week": selected + timedelta(days=7), "capacity": capacity,
+        "selected_date": selected, "focus_date": focus_date,
+        "previous_week": focus_date - timedelta(days=7), "next_week": focus_date + timedelta(days=7), "capacity": capacity,
         "alerts": _alerts(occurrences) if view_mode == "schedule" else [],
     })
 
@@ -2600,6 +2696,7 @@ def agenda_view(request):
         starts_at__lt=end_at,
     ).select_related("show", "episode", "weekly_assignment", "recurrence_slot", "preparation").order_by("starts_at") if station else []
     occurrences = list(occurrences)
+    set_play_status(station, occurrences)
     for item in occurrences: item.readiness = preparation_readiness(item)
     return render(request, "calendar_agenda.html", {"title": "Agenda", "occurrences": occurrences, "selected_date": start, "days": days, "alerts": _alerts(occurrences)})
 def history_view(request):

@@ -73,13 +73,15 @@
     {% if delivery.state == 'verification_pending' %}
     <section aria-label="Independent activation verification">
       <h4>Verify the active schedule</h4>
-      <p><strong>Independent verification required:</strong> compare the active controller state with the delivered changes above. This records schedule coverage only and never proves airing.</p>
+      {% if delivery.operation.state == 'activation_acknowledged' %}
       <form method="post" class="stacked-form">
         {% csrf_token %}{% include "originating_station_field.html" %}<input type="hidden" name="action" value="verify_activation"><input type="hidden" name="delivery" value="{{ delivery.pk }}">
-        <label>Independent controller evidence JSON file <input name="evidence_file" required></label>
-        <label><input type="checkbox" name="confirm_observation" required> I independently observed this exact BIN active on the selected controller</label>
+        {% include "activation_evidence_fields.html" with operation=delivery.operation %}
         <button type="submit">Record independent verification</button>
       </form>
+      {% else %}
+      <p>Check the current delivery status before recording independent confirmation. Recording requires a device acknowledgement.</p>
+      {% endif %}
     </section>
     {% endif %}
 

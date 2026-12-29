@@ -16,10 +16,10 @@ from django.utils import timezone
 
 from .automation import schedule_ready_binding
 from .media_queue import effective_preparation_status
+from .video_status import current_jobs, LABELS, RUNNING
 from .models import (
     Episode,
     Occurrence,
-    PreparationBatchItem,
     RecurrenceSlot,
     UploadedOccurrenceCoverage,
     WeeklyEpisodeAssignment,
@@ -27,7 +27,7 @@ from .models import (
 from .publication_workspace import pending_reviews
 from .services import calendar_capacity, schedule_alerts
 
-WAITING_STATES = {"queued", "encoding", "validating", "transferring", "verifying"}
+WAITING_STATES = RUNNING
 ACTIONABLE_STATES = {"failed", "blocked"}
 
 
@@ -139,7 +139,7 @@ def build_daily_work(station, selected_date):
     horizon_occurrences = [o for o in occurrences if o.ends_at > start]
     by_asset = {}
     for occurrence in horizon_occurrences:
-        if occurrence.asset_id:
+        if occurrence.asset_id and occurrence.status == "planned":
             by_asset.setdefault(occurrence.asset_id, []).append(occurrence)
 
     devices = list(station.devices.all().order_by("name", "pk"))
@@ -151,18 +151,19 @@ def build_daily_work(station, selected_date):
     preparation_cards = {}
 
     # Failed, blocked, and stale preparations are the canonical recovery state.
-    batch_items = PreparationBatchItem.objects.filter(
-        batch__target__station=station,
-        batch__removed_from_list=False,
-    ).exclude(batch__status__in=("draft", "cancelled")).select_related("asset", "batch__target", "asset__episode")
-    for batch_item in batch_items:
+    batch_items = current_jobs(station)
+    by_video = {}
+    for batch_item in batch_items.values():
+        by_video.setdefault(batch_item.asset_id, []).append(batch_item)
         state, blocker = effective_preparation_status(batch_item)
         target = batch_item.batch.target
         destination = target.destination_label
         asset = batch_item.asset
         if getattr(getattr(asset, "episode", None), "archived_at", None) is not None or getattr(getattr(getattr(asset, "episode", None), "show", None), "archived_at", None) is not None:
             continue
-        uses = [o.display_label for o in by_asset.get(asset.pk, [])]
+        if schedule_ready_binding(asset, target):
+            continue
+        uses = [f"{o.display_label} at {_when(o.starts_at, station)}" for o in by_asset.get(asset.pk, [])]
         asset_label = asset.file_name or asset.legacy_label or str(asset)
         if state in WAITING_STATES:
             uses_in_order = by_asset.get(asset.pk, [])
@@ -176,7 +177,9 @@ def build_daily_work(station, selected_date):
             waiting.append(card)
             preparation_cards[asset.pk, target.pk] = card
         elif state in ACTIONABLE_STATES or batch_item.approval_1_status == "stale":
-            reason = blocker or "Preparation needs review before this destination can use the media."
+            reason = f"{target.name} · {LABELS.get(state, 'Check preparation')}"
+            if blocker:
+                reason += f" · {blocker}"
             item = _add(actions, f"preparation:{asset.pk}:{target.pk}",
                         f"Review preparation for {asset_label}", reason,
                         _url("media-queue") + f"?batch={batch_item.batch_id}#item-{batch_item.pk}",
@@ -219,9 +222,7 @@ def build_daily_work(station, selected_date):
             # reviewed yet, and a replay must not create a second card.
             continue
         asset_prep = getattr(asset, "preparation_record", None)
-        relevant_items = list(PreparationBatchItem.objects.filter(
-            asset=asset, batch__target__station=station, batch__removed_from_list=False,
-        ).exclude(batch__status__in=("draft", "cancelled")).select_related("batch__target"))
+        relevant_items = by_video.get(asset.pk, [])
         relevant_device_ids = set(occurrence.programming.values_list("device_id", flat=True))
         relevant_device_ids.update(item.batch.target_id for item in relevant_items)
         play_reviews = reviews.get(occurrence.pk, {})
@@ -345,22 +346,23 @@ def build_daily_work(station, selected_date):
                 continue
         item = _add(actions, f"review:{batch.pk}", title, reason, batch.resume_url,
                     needed_at=when, group="upcoming", sort_at=first.starts_at)
-        item["action_label"] = "Continue delivery" if batch.approval_2_status == "approved" else "Review schedule"
+        item["action_label"] = "Continue delivery" if batch.approval_2_status == "approved" else "Resume review"
 
     # Capacity marks genuinely unplanned time as a separate schedule action.
     # Virtual-channel filler inside a reservation is intentionally not included.
     capacity_days = calendar_capacity(station, selected_date, days=(horizon_end - selected_date).days + 1)
-    unplanned_days = []
-    for day_capacity in capacity_days:
-        if any(interval.get("status") == "available" for interval in day_capacity.get("intervals", [])):
-            unplanned_days.append(day_capacity["date"])
-    if unplanned_days:
-        first_day = min(unplanned_days)
-        labels = ", ".join(day.strftime("%b %-d") for day in unplanned_days)
-        _add(actions, "unplanned:summary", "Review unplanned time",
-             f"Check the gaps in the plan for {labels}.",
-             _context_url("day-view", first_day), needed_at=first_day.isoformat(), group="upcoming",
-             sort_at=timezone.make_aware(datetime.combine(first_day, time.min), tz))
+    gaps = [(day["date"], interval) for day in capacity_days
+            for interval in day.get("intervals", []) if interval["status"] == "available"]
+    if gaps:
+        first_day, gap = gaps[0]
+        first = timezone.localtime(gap["start"], tz)
+        day_count = len({day for day, _ in gaps})
+        item = _add(actions, "unplanned:summary", "Review unplanned time",
+                    f"{day_count} {'days have' if day_count > 1 else 'day has'} open time through "
+                    f"{horizon_end:%b %-d}. First gap starts {first:%a %b %-d at %-I:%M %p}.",
+                    _context_url("day-view", first_day) + f"#gap-{first:%H%M}",
+                    group="upcoming", sort_at=first)
+        item["action_label"] = "Open first gap"
 
     # Runtime and schedule conflicts are distinct from intentional virtual-channel time.
     for occurrence in horizon_occurrences:
@@ -400,10 +402,10 @@ def build_daily_work(station, selected_date):
                     key = f"assignment:{slot.show_id}:{week_start.isoformat()}"
                     _add(actions, key, f"Choose episode for {slot.show.title}",
                          "This reserved premiere time has no episode or explicit No program choice.",
-                         _context_url("bulk-premiere-planner", selected_date, slot.show_id)
+                         _context_url("choose-content", selected_date, slot.show_id)
                          + f"&first_premiere_date={cursor.isoformat()}",
-                         needed_at=cursor.strftime("%Y-%m-%d"), group="upcoming",
-                         sort_at=timezone.make_aware(datetime.combine(cursor, time.min), tz))
+                         needed_at=_when(datetime.combine(cursor, slot.start_time, tz), station), group="upcoming",
+                         sort_at=datetime.combine(cursor, slot.start_time, tz))
             cursor += timedelta(days=1)
 
     # Past premiere exceptions are kept separate and never described as airing failures.

@@ -37,7 +37,7 @@ class StationDeliveryUXTests(TestCase):
 
     def test_workspaces_have_separate_media_and_schedule_actions(self):
         response = Client().get("/schedule/publish/")
-        self.assertContains(response, "Review pending schedule changes")
+        self.assertContains(response, "<h1>Review for approval</h1>")
         self.assertContains(response, "Confirm activation")
         self.assertNotContains(response, "Schedule insertion")
         media = Client().get("/intake/")

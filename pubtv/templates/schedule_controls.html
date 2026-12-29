@@ -1,19 +1,15 @@
+{% with focus=focus_date|default:selected_date %}
 <div class="schedule-toolbar">
   <nav class="schedule-modes" aria-label="Schedule view">
-    <a href="{% url 'schedule' %}?mode=day&amp;date={{ selected_date|date:'Y-m-d' }}"{% if request.GET.mode == 'day' or request.path == '/day/' %} aria-current="page"{% endif %}>Day</a>
-    <a href="{% url 'schedule' %}?mode=week&amp;date={{ selected_date|date:'Y-m-d' }}"{% if view_mode %} aria-current="page"{% endif %}>Week</a>
-    <a href="{% url 'schedule' %}?mode=agenda&amp;date={{ selected_date|date:'Y-m-d' }}&amp;days={{ days|default:'7' }}"{% if request.GET.mode == 'agenda' or request.path == '/agenda/' %} aria-current="page"{% endif %}>Agenda</a>
-    <a href="{% url 'schedule' %}?mode=recurring&amp;date={{ selected_date|date:'Y-m-d' }}&amp;days={{ days|default:'7' }}"{% if request.GET.mode == 'recurring' or request.path == '/schedule/recurring/' %} aria-current="page"{% endif %}>Recurring times</a>
+    <a href="{% url 'schedule' %}?mode=day&amp;date={{ focus|date:'Y-m-d' }}{% if view_mode == 'schedule' or request.GET.view == 'schedule' %}&amp;view=schedule{% endif %}"{% if request.GET.mode == 'day' or request.path == '/day/' or previous_date %} aria-current="page"{% endif %}>Day</a>
+    <a href="{% url 'schedule' %}?mode=week&amp;date={{ focus|date:'Y-m-d' }}{% if view_mode == 'schedule' or request.GET.view == 'schedule' %}&amp;view=schedule{% endif %}"{% if view_mode %} aria-current="page"{% endif %}>Week</a>
+    <a href="{% url 'schedule' %}?mode=agenda&amp;date={{ focus|date:'Y-m-d' }}&amp;days={{ days|default:'7' }}{% if view_mode == 'schedule' or request.GET.view == 'schedule' %}&amp;view=schedule{% endif %}"{% if request.GET.mode == 'agenda' or request.path == '/agenda/' %} aria-current="page"{% endif %}>Agenda</a>
+    <a href="{% url 'schedule' %}?mode=recurring&amp;date={{ focus|date:'Y-m-d' }}&amp;days={{ days|default:'7' }}"{% if request.GET.mode == 'recurring' or request.path == '/schedule/recurring/' %} aria-current="page"{% endif %}>Upcoming show times</a>
   </nav>
   <nav class="schedule-workflow-actions" aria-label="Schedule workflow">
-    <a class="button-link" href="{% url 'week-review' %}?date={{ selected_date|date:'Y-m-d' }}">Review week</a>
-    <a class="button-link" href="{% url 'schedule-publish' %}?date={{ selected_date|date:'Y-m-d' }}">{% if week_reviews %}Other schedule changes{% else %}Review pending changes{% endif %}</a>
-  </nav>
-  <nav class="schedule-toolbar-actions" aria-label="Current schedule view actions">
-    {% if view_mode %}
-      <a href="{% url 'schedule' %}?mode=week&amp;date={{ previous_week|date:'Y-m-d' }}&amp;view={{ view_mode }}">Previous week</a><strong>Week of {{ selected_date|date:'M j, Y' }}</strong><a href="{% url 'schedule' %}?mode=week&amp;date={{ next_week|date:'Y-m-d' }}&amp;view={{ view_mode }}">Next week</a>
-    {% elif request.GET.mode == 'agenda' or request.path == '/agenda/' %}<strong>Starting {{ selected_date|date:'M j, Y' }}</strong>
-    {% elif previous_date %}<a href="{% url 'schedule' %}?mode=day&amp;date={{ previous_date|date:'Y-m-d' }}">Previous day</a><strong>{{ selected_date|date:'l, F j, Y' }}</strong><a href="{% url 'schedule' %}?mode=day&amp;date={{ next_date|date:'Y-m-d' }}">Next day</a>{% endif %}
-    <a class="button-link primary" href="{% url 'occurrence-create' %}?date={{ selected_date|date:'Y-m-d' }}">Add to schedule</a>
+    <a href="{% url 'week-review' %}?date={{ focus|date:'Y-m-d' }}&amp;view={% if view_mode == 'schedule' or request.GET.view == 'schedule' %}schedule{% else %}capacity{% endif %}{% if previous_date %}&amp;origin=day{% include "calendar_filters.html" %}{% elif not view_mode %}&amp;origin={% if end_date %}recurring{% else %}agenda{% endif %}&amp;days={{ days|default:'7' }}{% endif %}">Check week</a>
+    <a href="{% url 'schedule-publish' %}?date={{ focus|date:'Y-m-d' }}">{% if week_reviews %}Other schedule changes{% else %}Review for approval{% endif %}</a>
+    <a class="button-link primary" href="{% url 'occurrence-create' %}?date={{ focus|date:'Y-m-d' }}&amp;origin={% if previous_date %}day{% elif view_mode %}week{% elif end_date %}recurring{% else %}agenda{% endif %}{% if view_mode == 'schedule' or request.GET.view == 'schedule' %}&amp;view=schedule{% endif %}{% if previous_date %}{% include "calendar_filters.html" %}{% elif not view_mode %}&amp;days={{ days|default:'7' }}{% endif %}">Add to schedule</a>
   </nav>
 </div>
+{% endwith %}

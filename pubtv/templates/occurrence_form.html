@@ -1,39 +1,34 @@
 {% extends "base.html" %}
+{% load static %}
 {% block page_title %}{{ title }} · ChannelDex{% endblock %}
 {% block content %}
 <div class="page-heading">
   <p class="eyebrow"><a href="{% url 'schedule' %}">Schedule</a> / {% if occurrence %}Edit{% else %}Add{% endif %}</p>
   <h1>{{ title }}</h1>
-  <p class="lede">{% if occurrence %}Update this planned item. Its revision is checked before saving so another tab cannot overwrite newer work.{% else %}Choose the workflow that matches what you are adding.{% endif %}</p>
+  <p class="lede">{% if occurrence %}Update this planned item. Its revision is checked before saving so another tab cannot overwrite newer work.{% else %}Add a one-time item. For a recurring program, <a href="{% url 'show-list' %}">choose a show</a> to plan its premiere and repeats.{% endif %}</p>
 </div>
-{% if not occurrence %}
-<div class="summary-grid">
-  <section class="list-card">
-    <h2>Plan show premieres</h2>
-    <p>Create recurring premiere and replay cycles from a show's configured weekly times.</p>
-    <a class="button-link primary" href="{% url 'show-list' %}">Choose a show</a>
-  </section>
-  <section class="list-card">
-    <h2>Add one-time item</h2>
-    <p>Add one PSA, station ID, filler, live event, episode, or other timed item without creating a recurring cycle.</p>
-  </section>
-</div>
-{% endif %}
-<form method="post" class="stacked-form" novalidate>
+<form method="post" class="stacked-form" data-occurrence-form novalidate>
   {% csrf_token %}{% include "originating_station_field.html" %}
   {% if form.non_field_errors %}<div class="form-errors">{{ form.non_field_errors }}</div>{% endif %}
   {% for field in form.visible_fields %}
-  <div class="field{% if field.errors %} has-error{% endif %}" data-field-name="{{ field.name }}">
+  {% if field.name == 'show' %}
+  <details data-occurrence-details{% if not form.is_live or form.show.errors or form.episode.errors or form.asset.errors or form.status.errors or form.reason.errors %} open{% endif %}>
+    <summary{% if not form.is_live %} hidden{% endif %}>Optional associations and plan details</summary>
+  {% endif %}
+  <div class="field{% if field.errors %} has-error{% endif %}" data-field-name="{{ field.name }}"{% if form.is_live and field.name == 'asset' and not field.errors %} hidden{% endif %}>
     {{ field.label_tag }}{{ field }}
     {% if field.name == 'starts_at' %}<button type="button" class="now-button" data-now-for="{{ field.id_for_label }}">Use current time</button>{% endif %}
     {% if field.help_text %}<div class="helptext">{{ field.help_text }}</div>{% endif %}
     {{ field.errors }}
   </div>
+  {% if field.name == 'item_type' %}<p class="helptext" data-live-guidance{% if not form.is_live %} hidden{% endif %}>Live · no video required</p>{% endif %}
+  {% if field.name == 'reason' %}</details>{% endif %}
   {% endfor %}
   {% for hidden in form.hidden_fields %}{{ hidden }}{% endfor %}
   <div class="form-actions">
     <button class="primary" type="submit">Save schedule plan</button>
-    <a class="button-link" href="{% if occurrence %}{% url 'occurrence-workbench' occurrence.pk %}{% else %}{% url 'schedule' %}{% endif %}">Cancel</a>
+    <a class="button-link" href="{% if occurrence %}{% url 'occurrence-workbench' occurrence.pk %}{% else %}{{ cancel_url }}{% endif %}">Cancel</a>
   </div>
 </form>
+<script src="{% static 'occurrence_form.js' %}" defer></script>
 {% endblock %}

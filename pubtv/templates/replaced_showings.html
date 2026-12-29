@@ -1,0 +1,4 @@
+{% if replacements %}
+  <p>Showings that will be replaced</p>
+  <ul>{% for play in replacements %}<li>{{ play.time }} · {{ play.label }}{% if play.recorded %} · Existing upload or airing evidence stays with this original showing{% endif %}</li>{% endfor %}</ul>
+{% endif %}
