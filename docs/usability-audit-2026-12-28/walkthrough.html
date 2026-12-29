@@ -1,0 +1,365 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>First use · ChannelDex navigation study</title>
+<style>
+@font-face{font-family:Plex;src:url('../../pubtv/static/fonts/IBMPlexSans-VariableFont_wdth,wght.ttf') format('truetype');font-weight:100 700;font-display:swap}
+:root{--ink:#152f45;--navy:#204b71;--accent:#006351;--line:#cdd9dd;--hint:#485f70;--paper:#fff;--wash:#f3f7f8;--warn:#943f27;--faint:#ecf4fa;font:100%/1.45 Plex,system-ui,sans-serif;color:var(--ink);background:var(--wash)}
+*{box-sizing:border-box}
+body,h1,h2,h3,p,ul{margin:0}
+body{overflow-wrap:anywhere}
+h1,h2,h3{line-height:1.2}
+h1{font-size:clamp(1.55rem,3vw,2rem);letter-spacing:-.025em}
+h2{font-size:1.25rem}
+h3{font-size:1.05rem}
+small,.hint{color:var(--hint);font-size:.94rem}
+a{color:var(--navy)}
+button,input,select{font:inherit;color:inherit}
+button,select,input{background:white;border:1px solid #95adbb;border-radius:.42rem;min-height:2.7rem;padding:.6rem .9rem}
+button{font-weight:600;line-height:1.25;cursor:pointer;color:var(--navy)}
+button:hover{background:#e8f1f6;border-color:var(--navy)}
+button.primary{background:var(--navy);border-color:var(--navy);color:white}
+button.primary:hover{background:#123453}
+button.text{background:transparent;border-color:transparent;text-decoration:underline;text-underline-offset:.22em}
+button[aria-current]{background:#e1edf6;border-color:transparent}
+button:disabled{cursor:default;opacity:.7}
+button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible{outline:.2rem solid #0063bc;outline-offset:3px}
+.wrap{width:min(100% - 2.4rem,72rem);margin:auto}
+.row,.tools,.top,.head,.switch{display:flex;align-items:center;gap:.65rem;flex-wrap:wrap}
+.top,.head,.between{justify-content:space-between}
+.study{font-size:.87rem;background:#132f46;color:white}
+.study .top{padding-block:.42rem}
+.study button{color:white;padding:.26rem .45rem;min-height:2rem;background:transparent;border-color:#7490a6;font-size:.875rem}
+.study strong{font-weight:600}
+.study select{color:var(--ink);font-size:.9rem;min-height:2rem;padding:.22rem .35rem;max-width:100%}
+.study :focus-visible{outline-color:#ffde94}
+header{background:white;border-bottom:1px solid var(--line)}
+header .top{padding-block:.7rem}
+img{width:9rem;max-width:100%;height:auto;display:block}
+nav{display:flex;gap:.15rem;flex-wrap:wrap}
+nav button{border-color:transparent;padding-inline:.8rem;min-height:2.45rem}
+.channel{padding:.3rem .7rem;font-weight:600;display:inline-flex;align-items:center;gap:.55rem;border-left:1px solid var(--line)}
+.channel:before{content:"";width:.55rem;height:.55rem;background:#268278;border-radius:50%}
+.layout{display:grid;grid-template-columns:minmax(0,1fr) minmax(13rem,16rem);gap:2.1rem;padding-block:1.8rem 3rem;align-items:start}
+main{min-width:0}
+.head{margin-bottom:1.25rem;gap:1rem}
+h1:focus{outline:none}
+.over{font-size:.78rem;letter-spacing:.1em;text-transform:uppercase;color:var(--hint);font-weight:650;margin-bottom:.48rem}
+.block{background:white;border:1px solid var(--line);border-radius:.72rem;margin:0 0 1rem;overflow:hidden}
+.pad,.line,.pane{padding:1.2rem 1.35rem}
+.line+.line,.line+.pane,.pane+.line{border-top:1px solid var(--line)}
+.block h2+p,.block h3+p,p+p{margin-top:.35rem}
+.block .tools{margin-top:1rem}
+.pane{background:var(--faint)}
+.green{background:#e6f5ee;color:#145a48}
+.warning{background:#fff2e8;color:#74321e}
+.tag{display:inline-block;line-height:1.4;font-size:.87rem;font-weight:600;border-radius:.3rem;padding:.18rem .5rem}
+.tag:not(.green,.warning){background:var(--faint);color:var(--navy)}
+.line.row>div{flex:1 1 17rem;min-width:0}
+aside{border-top:3px solid var(--navy);padding-top:.8rem}
+aside h2{font-size:1.13rem}
+aside p{margin-top:.7rem;font-size:.94rem;color:#324d61}
+aside .label{color:var(--accent);font-size:.8rem;text-transform:uppercase;letter-spacing:.06em;font-weight:650;margin-block:.2rem .45rem}
+aside details{margin-top:1.1rem;border-top:1px solid var(--line);padding-top:.75rem;font-size:.92rem}
+summary{cursor:pointer;font-weight:600;color:var(--navy)}
+.fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1.05rem}
+label.field{display:grid;align-content:start;gap:.35rem;font-weight:600}
+label input,label select{width:100%;min-width:0;font-weight:400}
+label small{font-weight:400}
+.full{grid-column:1/-1}
+.choice{display:flex;gap:.85rem;align-items:flex-start;padding:.85rem 0;cursor:pointer}
+.choice+.choice{border-top:1px solid var(--line)}
+.choice input{width:1.15rem;height:1.15rem;min-height:0;flex:none;margin:.18rem 0}
+.choice small{display:block}
+.date{min-width:8rem;font-weight:600;font-variant-numeric:tabular-nums}
+.notice{padding:.9rem 1rem;margin-bottom:1.1rem;border-radius:.45rem;border-left:.26rem solid #338369}
+.switch{gap:.3rem;margin:0 0 1rem}
+.switch button{border:1px solid var(--line)}
+.switch button[aria-current]{border-color:#6288a5}
+.spaced{margin-top:1rem}
+.stack{display:grid;gap:.75rem}
+hr{border:0;border-top:1px solid var(--line);margin:1.1rem 0}
+.subtle{color:var(--hint);font-size:.95rem;margin-top:1rem}
+.skip{position:absolute;left:-9999px;background:white;padding:.65rem}
+.skip:focus{top:.25rem;left:.25rem;z-index:2}
+fieldset{border:0;padding:0;min-width:0;margin:0}
+legend{font-weight:650;padding:0}
+.demo{display:block;color:#35596d;font-size:.9rem;margin-top:1rem}
+@media(max-width:62rem){.layout{grid-template-columns:1fr;gap:2rem}.channel{border:0;padding:0}aside{max-width:48rem}}
+@media(max-width:42rem){.wrap{width:calc(100% - 1.6rem)}.layout{padding-top:1.1rem}.fields{grid-template-columns:1fr}.pad,.line,.pane{padding:1rem}.channel{font-size:.9rem}header nav{order:3;width:100%}nav button{padding-inline:.52rem}.study .row{width:100%}.study label{max-width:100%}.study select{max-width:100%;width:100%}.tools>*{max-width:100%}.tools button{flex-grow:1}img{width:8rem}}
+</style>
+</head>
+<body>
+<a class="skip" href="#screen">Skip to example</a>
+<div class="study"><div class="wrap top">
+<strong>Navigation proposal · Sample data only</strong>
+<div class="row"><label for="example">Example</label><select id="example">
+<option value="work">Start here</option><option value="intake">First file</option><option value="week">Scheduled content</option>
+<option value="slot">Unassigned time</option><option value="failure">Failed preparation</option><option value="review">Approval</option>
+<option value="library">Library</option></select><button data-act="reset">Restart</button></div>
+</div></div>
+<header><div class="wrap top"><img alt="ChannelDex" src="../../pubtv/static/images/channeldex-full-logo-color.png">
+<nav aria-label="Example navigation"><button data-act="work">Work</button><button data-act="schedule">Schedule</button><button data-act="library">Library</button><button data-act="history">History</button><button data-act="settings">Settings</button></nav>
+<span class="channel">PUB-TV</span></div></header>
+<div class="wrap layout">
+<main id="screen" tabindex="-1"></main>
+<aside aria-labelledby="note-title"><div class="label">Design notes</div><h2 id="note-title"></h2><div id="note"></div><details><summary>About the example</summary><p>Start on Work or choose an example from the top bar. The example picker loads a fresh scenario. Times are Eastern. Nothing touches your files, devices or schedule.</p><p>These are annotated examples of the proposed navigation. Advanced editors, real verification and delivery are outside this prototype.</p></details></aside>
+</div>
+<script>
+(() => {
+'use strict'
+const main=document.getElementById('screen'), picker=document.getElementById('example')
+const out=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))
+const btn=(act,label,kind='')=>'<button type="button" data-act="'+act+'" class="'+kind+'">'+label+'</button>'
+const pageHeading=(title,action='',path='')=>'<div class="head"><div>'+(path?'<div class="over">'+path+'</div>':'')+'<h1 tabindex="-1">'+title+'</h1></div>'+action+'</div>'
+const box=body=>'<section class="block">'+body+'</section>'
+const line=(title,copy,action='')=>'<div class="line row between"><div><h3>'+title+'</h3><p class="hint">'+copy+'</p></div>'+action+'</div>'
+const note=(title,why,how)=>{document.getElementById('note-title').textContent=title; document.getElementById('note').innerHTML='<p>'+why+'</p><p>'+how+'</p>'}
+const tools=body=>'<div class="tools">'+body+'</div>'
+const stamp=(label,kind='')=>'<span class="tag '+kind+'">'+label+'</span>'
+let state, draft, currentPage, preparationOrigin
+function start(mode){
+ draft=null
+ preparationOrigin='library'
+ state={name:'Harbor Hour',code:'Harbor',title:'Harbor Lights',show:false,hasTime:false,date:'',device:'',saved:false,phase:'none',weeklyMode:'availability',slot:'',choice:''}
+ if(['week','slot','failure','review','library'].includes(mode)){
+  Object.assign(state,{show:true,hasTime:true,saved:true,date:'wed',device:'studio',phase:'ready',weeklyMode:'content'})
+  if(mode==='failure')state.phase='failed'
+ }
+ picker.value=mode
+ render(mode==='week'?'schedule':mode)
+}
+function render(page){
+ currentPage=page
+ // Unconfirmed edits must never become visible as scheduled or prepared work.
+ if(page==='edit'&&!draft)draft={...state}
+ const editing=['edit','create','time','confirm'].includes(page)
+ const s=editing?draft:state
+ const file='Harbor_Episode_1.mp4',title=out(s.title),show=out(s.name)
+ const scheduled=s.saved&&s.date==='wed'
+ let html=''
+ const tab=({week:'schedule',slot:'schedule',previewSlot:'schedule',review:'schedule',compare:'schedule',delivery:'schedule',check:'schedule',record:'library',reusable:'library',blockedReview:'schedule',attach:'library',prepare:'library',addnext:'schedule',queue:'work',failure:'work',intake:'work',edit:'work',confirm:'work',receipt:'work',create:'work',time:'work'})[page]||page
+ document.querySelectorAll('nav button').forEach(b=>{if(b.dataset.act===tab)b.setAttribute('aria-current','page');else b.removeAttribute('aria-current')})
+ const ready=s.phase==='ready', failed=s.phase==='failed', busy=s.phase==='queued',approved=s.phase==='approved'
+ const status=failed?'Preparation failed':busy?'Preparation queued':approved?'Approved · awaiting staging':ready?'Video verified':'Preparation not started'
+ const tag=stamp(status,failed?'warning':ready||approved?'green':'')
+ const focus=failed?btn('failure','Check preparation','primary'):busy?btn('queue','View progress'):approved?btn('delivery','View delivery steps'):ready?(scheduled?btn('review','Review for approval','primary'):btn('edit','Choose a time','primary')):btn('prepare','Prepare video')
+ const uses='<div class="line"><strong>Wed, Dec 30 · 7:00–7:30 PM</strong><p>'+show+' · '+title+' · Premiere</p></div><div class="line"><strong>Fri, Jan 1 · 9:00–9:30 AM</strong><p>'+show+' · '+title+' · Repeat</p></div>'
+ const place=()=>s.device?'Studio A · '+status:'No destination chosen'
+ if(page==='work'){
+  html=pageHeading('Work',btn('intake','Add media','primary'),'Monday, December 28')
+  if(!s.saved&&!draft)html+=box('<div class="pad"><h2>Plan your first showing</h2><p>Start with a video. Create the show while adding the file. Choose its first showing now or later.</p>'+
+    tools(btn('edit','Try a sample video'))+'</div>')
+  if(draft)html+=box(line(s.saved?'Finish planning '+file:'Finish adding '+file,'Draft saved · '+out(draft.title),btn('edit',s.saved?'Resume planning':'Resume adding media','primary')))
+  if(s.saved&&(!draft||busy))html+=box('<div class="pane"><h2>'+(busy?'In progress':failed?'Needs attention':approved?'Ready for delivery':'Next action')+'</h2></div>'+
+    line(show+' · '+title,(scheduled?'Wed, Dec 30 · 7:00 PM and one repeat':'In Library · no date chosen')+'<br>'+out(place()),scheduled||busy?focus:btn('edit','Choose a time'))+(failed?'<p class="line">Source folder unavailable. Reconnect the drive.</p>':''))
+  if(scheduled&&!s.slot)html+=box(line('Wed, Jan 6 · 7:00 PM',show+' needs an episode or a decision to leave this time empty.',btn('slot','Choose content')))
+  html+=box(line('Week of Dec 28',scheduled?'Review open time around the planned showings.':'No planned showings in this example.',btn('schedule',scheduled?'Open schedule':'See available times')))
+  note('Lead with the first real task','N02 · N07 — The empty channel originally opened with a 14-day gap warning. Here, Add media works even if the show has never been entered.','Try the sample video. A draft returns here if you leave before saving. A failed job shows its affected time and cause.')
+ }else if(page==='newSample'){
+  html=pageHeading('Try another example')+
+    box(line('One video per example','Starting over clears this sample only. No files or schedules are changed.'))+
+    tools(btn('startNew','Start a new example','primary')+
+    btn('work','Keep this example'))
+  note('Prototype scope','The walkthrough uses one sample episode at a time.','The actual product supports multiple files and shows. Starting another intake must keep existing records.')
+ }else if(page==='intake'){
+  html=pageHeading('Add media','','Work')+
+    box('<div class="pad"><h2>Choose a video</h2><p>Review the file before saving. You can schedule it without preparing it first.</p><div class="pane spaced">'+file+' · Source video</div>'+
+    tools(btn('edit','Use sample video','primary')+
+    btn('work','Cancel','text'))+'</div>')
+  note('One way to begin','N02 — The sample stands in for a local file selection. Inspection leads directly to the editable details.','In the app, keep Finder, pasted paths, multi-file intake and reusable catalog entries available. A recognized path still requires explicit reuse or correction.')
+ }else if(page==='edit'){
+  html=pageHeading(s.saved?'Plan this episode':'Add media',stamp('Draft · sample only'),'Work / '+file)+
+    box('<div class="pad fields"><label class="field full">Episode title<input data-field="title" required maxlength="160" value="'+title+'"></label><div><h3>Show</h3>'+
+    (s.show?'<p>'+show+'</p>':'<p class="hint">This channel has no shows yet.</p>'+
+    tools(btn('create','Create show','primary')))+'</div><div><h3>First showing</h3>'+
+    (s.hasTime?'<label class="field"><span class="hint">Eastern time</span><select aria-label="First showing" data-field="date"><option value="">Schedule later</option><option value="wed" '+
+    (s.date?'selected':'')+'>Wed, Dec 30 · 7:00 PM</option></select></label>':'<p class="hint">Schedule later</p>'+
+    (s.show?tools(btn('time','Set a premiere time')):''))+'</div>'+
+    (s.date?'<p class="full pane">Also scheduled for Friday, Jan 1 at 9:00 AM. The next premiere starts a new set of repeats.</p>':'')+'<label class="field full">Prepare video for<select data-field="device" '+(busy||ready?'disabled':'')+'><option value="">Prepare later</option><option value="studio" '+
+    (s.device?'selected':'')+'>Studio A</option></select><small>Preparation includes a verified transfer. Schedule approval is separate.</small></label></div>')+
+    tools((s.show?btn('confirm','Check details','primary'):'')+
+    btn('work','Save draft and leave','text'))
+  note('Keep setup inside intake','N02 · N03 — Change the episode title, create the show and set its first time here. Your edits stay in the draft.','Use Schedule later to keep only the catalog entry. A destination remains optional. The sample offers an existing device for the preparation branch.')
+ }else if(page==='create'){
+  html=pageHeading('Create show','','Add media / '+title)+
+    box('<div class="pad fields"><label class="field">Show name<input data-field="name" required value="'+show+'"></label><label class="field">Short code<input data-field="code" required value="'+out(s.code)+'"></label><p class="hint full">You can add producer details, links and delivery preferences later in Library.</p></div>')+
+    tools(btn('created','Create and return to video','primary')+
+    btn('edit','Cancel'))
+  note('Two required fields','N02 — Today the complete show form includes delivery preferences and four web links. Only title and code are required in the tested form.','The episode title stays visible. Cancel returns to the same draft without creating a show.')
+ }else if(page==='time'){
+  html=pageHeading('Set a premiere time','','Add media / '+show)+
+    box(line('Weekly premiere','Wednesday · 7:00–7:30 PM Eastern')+
+    line('Optional repeat','Friday · 9:00–9:30 AM Eastern')+'<div class="pane">This sample creates weekly times. You will still check the episode and dates before saving its showings.</div>')+
+    tools(btn('timed','Use these weekly times','primary')+
+    btn('edit','Cancel'))
+  note('Return to the same row','N03 — Opening premiere setup establishes the purpose. A production form would let the operator change weekday, start time, duration and repeats.','The example uses the audit schedule. Confirm the weekly times once, then review the suggested first showing in the draft.')
+ }else if(page==='confirm'){
+  html=pageHeading('Check details','','Work / Add media')+
+    box(line(show+' · '+title,file+' · Source video')+
+    (s.date?uses:line('Schedule later','No showings will be created.'))+
+    line(s.device?(ready?'Verified at Studio A':busy?'Queued for Studio A':'Prepare for Studio A'):'Prepare later',s.device?(ready?'The video has already been verified for this destination.':busy?'The current job will continue.':('Queue encoding and transfer for this destination.'+(s.date?' The schedule still needs approval.':''))):'No preparation or transfer will start.'))+
+    tools(btn('saved',s.date?(s.device&&!ready&&!busy?'Save, schedule and start preparation':'Save and schedule'):(s.device&&!ready&&!busy?'Save and start preparation':'Save to Library'),'primary')+
+    btn('edit','Edit choices'))
+  note('State every consequence','N03 — Show exactly which file and showings will be saved and whether transfer has been requested.','In the app, changes to the file, timing or destination invalidate the review. This example saves only in page memory.')
+ }else if(page==='receipt'){
+  html=pageHeading(scheduled?'Episode scheduled':'Saved to Library')+
+    box(line(show+' · '+title,scheduled?'Two showings saved. '+out(place()):'No showings added. '+out(place()))+
+    (scheduled?uses:''))+
+    tools((scheduled?btn('content','View scheduled showings','primary'):btn('record','Open episode','primary'))+
+    btn('work','Back to Work'))
+  note('Name the result','N08 · N10 — Leave a direct path to the affected showings or saved record. Catalog-only saves do not imply a preparation failure.','In the live workflow one scheduled group with a destination can already open its saved review directly. Keep that shortcut.')
+ }else if(page==='schedule'||page==='check'){
+  const checking=page==='check'
+  html=pageHeading(checking?'Check week':'Dec 28 – Jan 3',checking?btn('schedule','Back to '+
+    (s.weeklyMode==='content'?'scheduled content':'availability')):btn('check','Check week'),'Schedule · Week · Eastern time')
+  if(!checking)html+='<div class="switch">'+['availability','content'].map((k,i)=>'<button data-act="'+k+'" '+
+    (s.weeklyMode===k?'aria-current="true"':'')+'>'+(i?'Scheduled content':'Availability')+'</button>').join('')+'</div>'
+  if(scheduled)html+=box('<div class="pane row between"><div><h2>'+show+' · '+title+'</h2><p>'+
+    (s.device?'Studio A · ':'')+tag+'</p></div>'+
+    focus+'</div>'+(checking||s.weeklyMode==='content'?uses:line('Wed, Dec 30 · 7:00 PM and Fri, Jan 1 · 9:00 AM','Reserved · episode assigned',btn('content','See showings')))+(failed?'<p class="line">Source folder unavailable. Reconnect the drive.</p>':''))
+  if(scheduled)html+=box(line('Thu, Dec 31 · 6:30 PM','Town hall · Live · No video required',stamp('Check programming'))+
+    line('Thu, Dec 31 · 6:45 PM','Planned return to the virtual channel')+
+    line('Sat, Jan 2 · 8:00 AM','Open time · no item planned'))
+  if(!scheduled)html+=box(line('Wed, Dec 30 · 7:00 PM',s.hasTime?'Reserved · choose content':'Open time · no item planned',btn(s.saved||draft?'edit':'intake',draft?(s.saved?'Resume planning':'Resume adding media'):s.saved?'Choose a time':'Add media')))
+  if(scheduled)html+=box(line('Next week · Wed, Jan 6 · 7:00 PM',s.slot?out(s.slot):show+' · No episode selected',btn('slot',s.slot?'Review choice':'Choose content')))
+  html+='<p class="demo">Illustrative week excerpt · Other hours omitted</p>'
+  note('Keep the date and the view','N05 · N06 · N08 · N09 — A direct visit opens Availability. A saved episode opens Scheduled content. Check week returns to the same view.','Weekly coverage, a video problem and approval each have a different purpose. The same problem gets the same action wherever it appears.')
+ }else if(page==='slot'){
+  html=pageHeading('Choose content','','Schedule / Wed, Jan 6 · 7:00 PM')+
+    box('<div class="pane"><h2>'+show+'</h2><p>This choice also applies to Friday, Jan 8 at 9:00 AM.</p></div><div class="pad"><p><strong>No new episodes available.</strong> '+title+' already has a premiere on Dec 30.</p><p class="hint">Add a new episode or choose an alternative below.</p>'+
+    tools(btn('addnext','Add media for this time'))+'<hr><fieldset><legend>Other choices</legend>'+['Rerun · The lighthouse','No program'].map((t,i)=>'<label class="choice"><input type="radio" name="slot" value="'+t+'" '+
+    (s.choice===t?'checked':'')+'><span>'+t+'<small>'+(i?'Leave these showings without a program. Stops later automatic carry-forward.':'Use an older episode. Keep the pending queue unchanged.')+'</small></span></label>').join('')+'</fieldset></div>')+
+    tools(btn('previewSlot','Preview both times','primary')+
+    btn('cancelSlot','Cancel'))
+  note('Start from the reservation','N04 — The current planner preselected an ineligible episode. Here, that episode stays visible with an explanation.','The older episode is illustrative. No program requires an explicit selection. Both choices show the affected dates before a decision.')
+ }else if(page==='addnext'){
+  html=pageHeading('Add media for Jan 6','','Work / '+show)+
+    box(line('Wed, Jan 6 · 7:00 PM','Show and time carried into the new intake. No choice has been committed.')+
+    line('Choose a new file','This example ends before selecting a second video.'))+
+    tools(btn('slot','Back to content choices'))
+  note('Preselect the context','N04 — If the file has just arrived, the operator should only need to identify the episode.','Keep Jan 6 and the selected show attached to the draft, subject to a fresh availability check.')
+ }else if(page==='previewSlot'){
+  html=pageHeading('Check both times','','Schedule / '+show)+
+    box(line(out(s.choice),'Wed, Jan 6 · 7:00 PM and Fri, Jan 8 · 9:00 AM')+
+    line('Episode order unchanged','No new episode will be consumed.'))+
+    tools(btn('saveSlot','Confirm choice','primary')+
+    btn('slot','Edit choice'))
+  note('Make the scope explicit','N04 — An intentional empty slot differs from an unresolved reservation.','Show the repeat even if it falls in the next calendar week. Preserve one-off exceptions and review any conflicts.')
+ }else if(page==='library'||page==='record'){
+  html=pageHeading(page==='library'?'Library':title,btn('intake','Add media'),'Shows & episodes')
+  if(s.saved)html+=box(line(show+' · '+title,scheduled?'Premiere Wed, Dec 30 · Repeat Fri, Jan 1':'No showings planned',page==='library'?btn('record','Open episode'):scheduled?btn('content','View showings'):btn('edit','Choose a time'))+
+    line(file,'Source · v1 · '+out(place()),ready&&!scheduled?'':focus))
+  else html+=box(line('Start your Library','Add a video and create its show together.',btn('edit',draft?'Resume adding media':'Use sample video')))
+  if(page==='library')html+=box('<div class="pane"><h2>Reusable media</h2></div>'+
+    line('Harbor station ID','Catalog only · no file attached',btn('attach','Attach file')))
+  note('Give every state a useful verb','N10 — Attach file is appropriate for a record that never had one. Locate file is for a known source that has moved.','The example keeps both types of media discoverable. Retain real search, filters, archived records and relink review.')
+ }else if(page==='reusable'){
+  html=pageHeading('Harbor station ID','','Library / Reusable media')+
+    box(line('No file attached','Catalog only · no preparation started',btn('attach','Attach file','primary')))+
+    tools(btn('library','Back to Library'))
+  note('Return to the record','N08 · N10 — The operator returns to the exact reusable item and can see whether a source is attached.','A missing source previously associated with the record would offer Locate file instead.')
+ }else if(page==='attach'||page==='prepare'){
+  html=pageHeading(page==='attach'?'Attach file':'Prepare video','','Library')+
+    box(page==='attach'?line('Harbor station ID','Choose a local source to attach to the existing record. Keep the catalog identity and history.'):line(file,'Source · v1 · Prepare for Studio A. Verify the exact file and destination before transfer.'))+
+    tools(page==='attach'
+      ? btn('reusable','Back to reusable media')
+      : (btn('queued','Simulate confirmed preparation','primary')+btn(preparationOrigin,'Cancel')))
+  note('Retain the record','N05 · N10 — These handoffs use the record that was already selected.','The prototype does not read a file or transfer anything. Real intake still requires reviewed file identity and a destination.')
+ }else if(page==='failure'||page==='queue'){
+  html=pageHeading(failed?'Check preparation':'Preparation in progress','','Work / Studio A')+
+    box('<div class="pane '+(failed?'warning':'')+'"><h2>'+title+'</h2><p>'+file+' · '+status+'</p></div>'+
+    line(failed?'Source folder unavailable':'Preparation in progress',failed?'Reconnect the drive. Retry only when the source is available.':'No further action while this job is running.')+
+    (scheduled?uses:''))+
+    tools((failed?btn('queued','Simulate retry','primary'):btn('verified','Simulate verified file','primary'))+
+    (scheduled?btn('blockedReview','Open saved review')+btn('content','Back to showings'):btn('library','Back to Library')))
+  note('Failures require action','N05 · N11 — Queued work needs no intervention. A failure needs a cause, a recovery step and a return to the same review.','The two simulation buttons illustrate changes in state. A real operator cannot manually declare verification complete.')
+ }else if(page==='blockedReview'){
+  html=pageHeading('Saved schedule review','','Schedule / Studio A')+
+    box('<div class="pane"><h2>'+show+' · '+title+'</h2><p>'+tag+'</p></div>'+uses)+
+    box(line(failed?'Source folder unavailable':'Preparation is in progress',
+      failed?'Reconnect the drive. The selected showings are saved.':'The selected showings are saved. Wait for verification before comparing.',
+      failed?btn('failure','Check preparation','primary'):btn('queue','View progress')))+
+    tools(btn('content','Back to showings'))
+  note('Resume without reselecting','N05 · N11 — The failed and queued states retain the same two plays and destination.','No approval control is available while media is unverified.')
+ }else if(page==='review'||page==='compare'||page==='delivery'){
+  html=pageHeading(approved?'Changes approved':page==='compare'?'Check changes':'Review for approval','','Schedule / Studio A')
+  if(approved)html+='<p class="notice green">Approval recorded in this sample. Nothing has been sent or activated.</p>'
+  html+=box('<div class="pane row between"><h2>'+show+' · '+title+'</h2>'+tag+'</div>'+uses)
+  if(approved)html+=box(line('1 · Stage the approved file','Keep a recovery copy before replacing anything.')+
+    line('2 · Activate on Studio A','A separate explicit decision replaces the active schedule.')+
+    line('3 · Verify activation','Check independent device evidence. Acknowledgement alone is insufficient. Airing evidence remains separate.'))+
+    tools(btn('work','Back to Work'))
+  else html+=box(line(page==='compare'?'2 additions · 0 changes · 0 removals':'Compare with Studio A',page==='compare'?'All other entries stay in place. Approval records your decision only.':'Read the device schedule to check these two additions. Nothing is sent.'))+
+    tools(btn(page==='compare'?'approved':'compare',page==='compare'?'Approve sample changes':'Compare sample schedules','primary')+
+    btn('content','Back to showings'))
+  note('One decision at a time','N11 · N12 — The comparison names the destination and exact change set. Operators approve only what they reviewed.','Staging, activation, recovery and independent evidence stay distinct. This example stops before any device action.')
+ }else if(page==='history'||page==='settings'){
+  html=pageHeading(page==='history'?'History':'Settings','','PUB-TV')+(page==='history'?box(line('Uploaded schedules','No matching upload recorded for this sample.')+
+    line('Airing evidence','No confirmed airing recorded.')+
+    line('Change log',s.saved?title+' · Episode saved':'No episode saved in this example.')):box(line('Channel','PUB-TV · Eastern time')+
+    line('Playback destinations','Studio A · sample only')+
+    line('Schedule defaults','Review recurring times on the show.')))+
+    tools(btn('work','Back to Work'))
+  note('Separate records from setup','N01 · N11 — History answers what happened. Settings controls the working channel, devices and defaults.','Illustrative summaries only. In the app, keep historical records read-only here, scoped to their channel and linked to the episode.')
+ }
+ main.innerHTML=html
+ if(page==='slot')main.querySelector('[data-act="previewSlot"]').disabled=!s.choice
+ main.querySelector('h1').focus({preventScroll:true})
+ window.scrollTo(0,0)
+}
+function sync(e){
+ const el=e.target,key=el.dataset.field
+ if(key&&draft)draft[key]=el.value
+ if(el.name==='slot'){state.choice=el.value;main.querySelector('[data-act="previewSlot"]').disabled=false}
+}
+main.addEventListener('input',sync)
+main.addEventListener('change',e=>{
+ sync(e)
+ if(e.target.dataset.field==='date'){render('edit');main.querySelector('[data-field="date"]').focus()}
+})
+document.addEventListener('click',e=>{
+ const el=e.target.closest('button[data-act]')
+ if(!el)return
+ const a=el.dataset.act,s=state
+ if(a==='reset'){start('work');return}
+ if(a==='intake'&&s.saved&&!draft){render('newSample');return}
+ if(a==='startNew'){start('intake');return}
+ if(a==='intake'&&draft){render('edit');return}
+ if(['created','confirm','time','create'].includes(a)){
+  for(const f of main.querySelectorAll('[required]')){f.setCustomValidity(f.value.trim()?'':'Enter a value to continue.');if(!f.reportValidity())return}
+ }
+ if(a==='created'){draft.show=true;render('edit');return}
+ if(a==='timed'){draft.hasTime=true;draft.date='wed';render('edit');return}
+ if(a==='saved'){
+  const {name,code,title,show,hasTime,date,device}=draft
+  Object.assign(s,{name,code,title,show,hasTime,date,device,saved:true})
+  draft=null
+  s.phase=device?(s.phase==='ready'?'ready':'queued'):'none'
+  s.weeklyMode=date?'content':'availability'
+  render(date&&device?(s.phase==='ready'?'review':'blockedReview'):'receipt')
+  return
+ }
+ if(a==='prepare')preparationOrigin=currentPage
+ if(a==='queued'){
+  s.phase='queued'
+  s.device='studio'
+  if(draft)Object.assign(draft,{device:s.device,phase:s.phase})
+  render('queue')
+  return
+ }
+ if(a==='verified'){s.phase='ready';if(draft)draft.phase=s.phase;render(s.date?'review':'record');return}
+ if(a==='approved'){s.phase='approved';render('delivery');return}
+ if(a==='cancelSlot'){s.choice=s.slot;render('schedule');return}
+ if(a==='saveSlot'){s.slot=s.choice;s.weeklyMode='content';render('schedule');return}
+ if(a==='availability'||a==='content'){s.weeklyMode=a;render('schedule');return}
+ render(a)
+})
+picker.addEventListener('change',()=>start(picker.value))
+start('work')
+})()
+</script>
+</body>
+</html>
