@@ -29,7 +29,7 @@
     const notice = document.querySelector('[data-review-update]');
     if (notice) notice.textContent = 'Review updated. ' + (next.querySelector('.review-step p')?.textContent || '');
   }
-  const labels = {queued: 'Queued', pending: 'Queued', encoding: 'Encoding', validating: 'Validating', transferring: 'Transferring', verifying: 'Verifying', ready: 'Ready', blocked: 'Needs attention', failed: 'Needs attention'};
+  const labels = {queued: 'Queued', pending: 'Queued', encoding: 'Encoding', validating: 'Validating', transferring: 'Transferring', verifying: 'Verifying', ready: 'Ready', blocked: 'Preparation blocked', failed: 'Preparation failed'};
   let inFlight = false, workspaceStale = false;
   function blockStaleWorkspace() {
     workspaceStale = true;

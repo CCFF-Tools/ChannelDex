@@ -14,11 +14,12 @@ from django.db.models import F, Max, Q
 from django.shortcuts import render, redirect
 from django.utils import timezone
 
-from .automation import canonical_hash, schedule_ready_binding, target_settings_snapshot
+from .automation import canonical_hash, target_settings_snapshot
 from .models import (Device, MediaAsset, Occurrence, OccurrenceRevisionSelection,
     PreparationBatchItem, PublicationCycleSelection, SchedulePublicationBatch,
     UploadedOccurrenceCoverage, WeeklyEpisodeAssignment)
 from .services import audit
+from .video_status import describe, current_jobs
 from .active_station import resolve_active_station
 
 SALT = "channeldex.schedule-cycle-review.v1"
@@ -42,6 +43,7 @@ class PreparationRow:
     blockers: tuple
     entries: tuple
     job: PreparationBatchItem | None
+    video: dict
 
 
 def _assignment_snapshot(assignment):
@@ -104,8 +106,8 @@ def _active_covered_ids(occurrences, target):
 
 
 def media_readiness(asset, target):
-    binding = schedule_ready_binding(asset, target) if asset else None
-    return {"state": "ready" if binding else "waiting", "label": "Ready" if binding else "Waiting for media", "binding": binding}
+    job = current_jobs(target.station, [asset.pk]).get((asset.pk, target.pk)) if asset else None
+    return describe(asset, target, job)
 
 
 def prepared_asset_suggestions(assignment, target):
@@ -148,10 +150,11 @@ def preview_schedule_preparation(target, selections, *, now=None):
                 errors.append("A linked occurrence no longer matches this cycle's episode")
         if not use:
             errors.append("no future uncovered planned occurrences")
-        ready = bool(asset and schedule_ready_binding(asset, target))
-        job = PreparationBatchItem.objects.filter(asset=asset, batch__target=target).order_by("-pk").first() if asset else None
+        video = media_readiness(asset, target)
+        ready = bool(video["binding"])
+        job = video["job"]
         rows.append(PreparationRow(assignment, asset, tuple(use), tuple(skip),
-            "ready" if ready else "waiting", tuple(errors), tuple(entries), job))
+            "ready" if ready else "waiting", tuple(errors), tuple(entries), job, video))
         included.extend(use); excluded.extend(skip); blockers.extend(errors)
         snapshots.append({"assignment": _assignment_snapshot(assignment), "asset": _planned_video(asset, job),
             "occurrences": [{"id": entry["occurrence"].pk, "revision": entry["occurrence"].revision,
@@ -219,17 +222,22 @@ def confirm_schedule_preparation(target, selections, reviewed_snapshot, *, actor
 
 def publication_readiness(batch):
     choices = list(batch.cycle_selections.select_related("asset", "assignment__episode", "preparation_item").order_by("pk"))
-    waiting = [choice for choice in choices if not schedule_ready_binding(choice.asset, batch.target)]
-    states = []
-    for choice in waiting:
-        choice.current_job = (choice.asset.preparation_batch_items.filter(
-            batch__target=batch.target, batch__removed_from_list=False,
-        ).exclude(batch__status__in=("draft", "cancelled", "in_progress")).order_by("-pk").first())
-        job = choice.current_job
-        choice.running = bool(job and job.approval_1_status != "stale" and job.execution_status in {
-            "pending", "encoding", "validating", "transferring", "verifying",
-        })
-        states.append([choice.pk, job.pk if job else None, choice.running])
+    jobs = current_jobs(batch.target.station, [choice.asset_id for choice in choices])
+    states, waiting = [], []
+    seen = set()
+    for choice in choices:
+        if choice.asset_id in seen:
+            continue
+        seen.add(choice.asset_id)
+        job = jobs.get((choice.asset_id, batch.target_id))
+        video = describe(choice.asset, batch.target, job)
+        if video["binding"]:
+            continue
+        choice.current_job = job
+        choice.video = video
+        choice.running = video["running"]
+        waiting.append(choice)
+        states.append([choice.pk, job.pk if job else None, video["state"], video["reason"]])
     return {"label": "Waiting for media" if waiting else "Media ready" if choices else "Selected changes",
         "waiting": waiting, "ready": not waiting, "running": bool(waiting) and all(c.running for c in waiting),
         "waiting_key": canonical_hash(states) if states else ""}

@@ -20,6 +20,7 @@ from django.core.exceptions import ValidationError
 from django.http import HttpResponseBadRequest, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
+from django.urls import reverse
 
 from .automation import approve_snapshot, canonical_hash, preparation_batch_snapshot, schedule_ready_binding, _sha256_file
 from .media_identity import asset_claim, file_metadata
@@ -39,6 +40,8 @@ def effective_preparation_status(item):
         return None, ""
     if item.batch.status == "cancelled":
         return "cancelled", item.blocker
+    if item.approval_1_status == "stale":
+        return "blocked", item.blocker or "The source changed. Review the file again."
     state = "queued" if item.execution_status == "pending" else item.execution_status
     if state == "ready" and not schedule_ready_binding(item.asset, item.batch.target):
         return "blocked", STALE_READY_BLOCKER
@@ -50,6 +53,22 @@ def effective_preparation_state(item):
     return effective_preparation_status(item)[0]
 
 
+def _current_job_ids(station):
+    from django.db.models import Max
+    jobs = PreparationBatchItem.objects.filter(batch__removed_from_list=False).exclude(
+        batch__status__in=("draft", "cancelled", "in_progress"))
+    if station is not None:
+        jobs = jobs.filter(batch__target__station=station)
+    return jobs.order_by().values("asset_id", "batch__target_id").annotate(latest=Max("pk")).values("latest")
+
+
+def _queue_status(item):
+    state, reason = effective_preparation_status(item)
+    if state in {"failed", "blocked"} and schedule_ready_binding(item.asset, item.batch.target):
+        return "ready", ""
+    return state, reason
+
+
 def accepted_media_batches(station=None, scope="", *, focus=None):
     """Return accepted batches, retaining cancelled ones until explicitly hidden."""
     batches = PreparationBatch.objects.filter(removed_from_list=False, **({"target__station": station} if station is not None else {})).exclude(status__in=("draft", "in_progress"))
@@ -58,7 +77,8 @@ def accepted_media_batches(station=None, scope="", *, focus=None):
     if scope in {"attention", "active"}:
         wanted = {"failed", "blocked"} if scope == "attention" else {"queued", "encoding", "validating", "transferring", "verifying"}
         candidate_items = PreparationBatchItem.objects.filter(batch__in=batches).select_related("batch", "asset", "batch__target")
-        batch_ids = {item.batch_id for item in candidate_items if effective_preparation_state(item) in wanted}
+        batch_ids = {item.batch_id for item in candidate_items.filter(pk__in=_current_job_ids(station))
+                     if _queue_status(item)[0] in wanted}
         batches = batches.filter(pk__in=batch_ids)
     result = list(
         batches.distinct()
@@ -264,13 +284,14 @@ def queue_summary(station=None):
     items = PreparationBatchItem.objects.filter(batch__removed_from_list=False).exclude(batch__status__in=("draft", "in_progress")).select_related("batch", "asset", "asset__episode").order_by("batch__created_at", "position", "pk")
     if station is not None:
         items = items.filter(batch__target__station=station)
+    current = {row["latest"] for row in _current_job_ids(station)}
     counts = {state: 0 for state in QUEUE_STATES}
     rows = []
     for item in items:
-        state, blocker = effective_preparation_status(item)
+        state, blocker = _queue_status(item) if item.pk in current else effective_preparation_status(item)
         if state is None:
             continue
-        if state != "cancelled":
+        if item.pk in current and state != "cancelled":
             counts[state] = counts.get(state, 0) + 1
         rows.append({"id": item.pk, "batch_id": item.batch_id, "target_id": item.batch.target_id, "target": item.batch.target.destination_label, "episode": getattr(item.asset.episode, "title", ""), "file_name": item.asset.file_name, "state": state, "blocker": blocker})
     return {"counts": counts, "items": rows, "updated_at": timezone.now().isoformat()}
@@ -348,7 +369,9 @@ def relink_review_result(review):
         params = {"path": review.proposed_path}
         if review.asset.episode_id:
             params.update(show=review.asset.episode.show_id, episode=review.asset.episode_id)
-        result["new_intake_url"] = "/media/?" + urlencode(params)
+            result["new_intake_url"] = "/media/?" + urlencode(params)
+        else:
+            result["new_intake_url"] = reverse("connected-intake") + "?" + urlencode({"replacement": review.token})
     return result
 
 
@@ -684,11 +707,11 @@ def _intake_candidate_context(review):
     return candidates
 
 
-def _store_intake_premiere_proposals(review):
+def _store_intake_premiere_proposals(review, *, start=None):
     """Persist the reviewable proposals for each currently available candidate."""
     from .premiere_planning import premiere_candidates
 
-    candidates = premiere_candidates(review.show)
+    candidates = premiere_candidates(review.show, start=start)
     proposals = {}
     for candidate in candidates:
         if candidate["occupied"]:
@@ -986,6 +1009,8 @@ def media_queue(request):
             "submission_token": request.POST.get("submission_token") or uuid.uuid4(), "connected": connected, "setup_context": setup_context}, status=400)
     scope = request.GET.get("scope", "")
     batches = accepted_media_batches(station, scope=scope, focus=request.GET.get("batch"))
+    if batches:
+        _add_review_links(station, batches)
     episodes = list(Episode.objects.filter(show__station=station).order_by("show_id", "title").values("id", "show_id", "title"))
     response = render(request, "media_queue.html", {"batches": batches, "queue": queue_summary(station), "targets": eligible_destination_devices(station), "shows": Show.objects.filter(station=station), "episodes": episodes, "submission_token": uuid.uuid4(), "connected": connected, "scope": scope, "setup_context": setup_context})
     if connected["accepted"]:
@@ -993,13 +1018,42 @@ def media_queue(request):
     return response
 
 
-def retry_media_queue_item(item_id):
+def _add_review_links(station, batches):
+    from .models import Occurrence
+    from .publication_workspace import pending_reviews
+    from .video_status import current_jobs
+
+    assets = {item.asset_id for batch in batches for item in batch.items.all()}
+    jobs = current_jobs(station, assets)
+    plays = list(Occurrence.objects.filter(station=station, asset_id__in=assets, status="planned"))
+    by_play = pending_reviews(station, plays)
+    reviews = {}
+    for play in plays:
+        for target, review in by_play.get(play.pk, {}).items():
+            reviews.setdefault((play.asset_id, target), {})[review.pk] = review
+    for batch in batches:
+        for item in batch.items.all():
+            key = (item.asset_id, batch.target_id)
+            item.superseded_job = jobs.get(key) != item
+            if not item.superseded_job:
+                item.linked_reviews = reviews.get(key, {}).values()
+
+
+def retry_media_queue_item(item_id, *, station=None):
     """Explicitly requeue one failed/blocked item; siblings are untouched."""
     with transaction.atomic():
-        item = PreparationBatchItem.objects.select_for_update().select_related("batch").get(pk=item_id)
+        items = PreparationBatchItem.objects.select_for_update().select_related("batch")
+        if station is not None:
+            items = items.filter(batch__target__station=station)
+        item = items.get(pk=item_id)
         PreparationBatch.objects.select_for_update().get(pk=item.batch_id)
-        if item.batch.status == "cancelled":
+        if item.batch.status == "cancelled" or item.batch.removed_from_list:
             raise ValueError("Cancelled media batches cannot be retried.")
+        if item.batch.status in ("draft", "in_progress") or items.filter(
+            asset_id=item.asset_id, batch__target_id=item.batch.target_id,
+            batch__removed_from_list=False, pk__gt=item.pk,
+        ).exclude(batch__status__in=("draft", "cancelled", "in_progress")).exists():
+            raise ValueError("Open the latest submitted preparation for this video and destination.")
         if item.approval_1_status == "stale":
             raise ValueError("Source input changed; a fresh intake review is required before resuming.")
         if item.execution_status not in {"failed", "blocked"}:
@@ -1024,13 +1078,17 @@ def media_item_retry(request, item_id):
     if request.method != "POST":
         return JsonResponse({"error": "POST required"}, status=405)
     try:
-        job = retry_media_queue_item(item_id)
+        station = resolve_active_station(request)
+        if station is None:
+            raise PreparationBatchItem.DoesNotExist
+        job = retry_media_queue_item(item_id, station=station)
     except PreparationBatchItem.DoesNotExist:
         return JsonResponse({"error": "Item not found"}, status=404)
     except ValueError as exc:
         messages.error(request, str(exc))
     else:
-        messages.success(request, "This item was queued for an explicit retry.")
+        messages.success(request, "Preparation queued again. You can resume the saved schedule review.")
+        return redirect(f"{reverse('media-queue')}?batch={job.batch_id}#item-{item_id}")
     return redirect("media-queue")
 
 

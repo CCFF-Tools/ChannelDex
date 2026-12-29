@@ -92,3 +92,14 @@ checks run; this acceptance document is not a claim that validation has passed.
 4. For eligible additions, **Compare with device schedule** requests local file generation, a read of the selected device’s current schedule and a comparison. The operator reviews the exact changes before approving. Staging, activation and confirmation retain their own controls. Edits, removals and recovery retain their existing checks.
 
 The changes reuse the existing routes, schedule records and job queue. Previously saved intake reviews keep their original confirmation behavior. A planned or approved showing supplies no evidence of airing.
+
+## First show through approval
+
+**Accepted** — Implement the four stages of the [first-use audit](usability-audit-2026-12-28/README.md) in order. The following describes the resulting operator path.
+
+1. **Choose content** opens the premiere that owns the selected showing, including a repeat early in the next calendar week. Check the episode, file and affected plays before confirming. Already assigned episodes stay in their recorded queue state but are omitted from new-episode suggestions. Reruns, **No program** and bulk planning remain explicit choices.
+2. **Add media** keeps the file in view while the operator creates a show and adds its weekly premiere and optional repeats. A first showing can be selected now or deferred. Returning from device setup restores the saved draft. If a second tab changed the draft, recheck the row before applying any device. Catalog-only saves start no job. Where original bytes were never verified, a replacement is a separate version.
+3. **Work** groups preparation failures by file and destination and links to recovery and the saved review. Live events need a title, time and duration. **Check week** covers gaps and readiness. **Review for approval** covers selected changes for a device. Approval, staging, activation and independent confirmation are separate actions. The local evidence picker accepts an existing observation from the verification process.
+4. **Schedule** keeps the selected day, view and filters when checking the week or returning from a timed entry. Open intervals offer **Add here** with the start time filled in. The channel switcher appears when multiple channels exist.
+
+**Open** — Validate discoverability with first-time operators. Browser walkthroughs with synthetic media and simulated devices exercise the interface without establishing real device compatibility or evidence of airing.

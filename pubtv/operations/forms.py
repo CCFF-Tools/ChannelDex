@@ -76,7 +76,7 @@ class OccurrenceForm(forms.ModelForm):
 
     class Meta:
         model = Occurrence
-        fields = ["item_type", "label", "show", "episode", "asset", "starts_at", "planned_duration_seconds", "status", "reason"]
+        fields = ["item_type", "label", "starts_at", "planned_duration_seconds", "show", "episode", "asset", "status", "reason"]
         labels = {"starts_at": "Start date and time"}
         help_texts = {
             "starts_at": "Interpreted in the ChannelDex station timezone (America/Detroit).",
@@ -94,12 +94,22 @@ class OccurrenceForm(forms.ModelForm):
             self.fields["asset"].queryset = MediaAsset.objects.filter(
                 Q(station=station) | Q(station__isnull=True, episode__show__station=station)
             )
-        self.fields["label"].required = False
-        self.fields["label"].help_text = "Used for station IDs, PSAs, filler, live events, and other non-episode items. Episode labels are derived."
+        self.fields["label"].required = self.is_live
+        self.fields["label"].label = "Title" if self.is_live else "Label"
+        self.fields["label"].error_messages["required"] = "Enter a title for this live event."
+        if self.is_live:
+            self.fields["status"].required = False
+            self.fields["asset"].widget.attrs["disabled"] = True
+
+    @property
+    def is_live(self):
+        return self["item_type"].value() == "live"
 
     def clean(self):
         data = super().clean()
         item_type, show, episode, asset = data.get("item_type"), data.get("show"), data.get("episode"), data.get("asset")
+        if item_type == "live" and not data.get("status"):
+            data["status"] = self.instance.status
         if (data.get("status") == "planned" and data.get("starts_at")
                 and data["starts_at"] >= timezone.now()
                 and ((episode and (episode.archived_at or episode.show.archived_at))
@@ -117,7 +127,7 @@ class OccurrenceForm(forms.ModelForm):
             self.add_error("asset", "Live items cannot have a media asset.")
         elif asset and episode and asset.episode_id != episode.pk:
             self.add_error("asset", "Choose an asset belonging to this episode.")
-        elif item_type != "episode" and not (data.get("label") or "").strip():
+        elif item_type not in {"episode", "live"} and not (data.get("label") or "").strip():
             self.add_error("label", "Enter a label for this non-episode item.")
         return data
 

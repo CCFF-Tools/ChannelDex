@@ -2,7 +2,9 @@
 {% block page_title %}Work · ChannelDex{% endblock %}
 {% block content %}
 <div class="page-heading work-heading">
-  <div><p class="eyebrow">Work</p><h1>Incoming and unfinished work</h1></div>
+  <div>{% if first_use %}<h1>Plan your first showing</h1>
+    <p class="lede">Add a video to create a show, name its first episode and choose a weekly time. You can also save the episode and schedule it later.</p>
+    {% else %}<h1>Incoming and unfinished work</h1>{% endif %}</div>
   {% if station %}<div class="action-bar"><a class="button-link primary" href="{% url 'connected-intake' %}">Add media</a>
     <a class="button-link" href="{% url 'schedule' %}?date={{ selected_date|date:'Y-m-d' }}">Open schedule</a>
   </div>{% endif %}
@@ -18,15 +20,15 @@
         <div>
           <h3>{{ item.title }}</h3>
           <p>{% firstof item.reason item.blocker %}</p>
-          {% if item.needed_at or item.next_airtime %}<p class="muted">{% if item.suggested_airtime %}Suggested premiere{% else %}Needed by{% endif %} {% firstof item.needed_at item.next_airtime %}</p>{% endif %}
+          {% if item.needed_at or item.next_airtime %}<p class="muted">{% if item.suggested_airtime %}Suggested premiere{% elif group.past %}Scheduled for{% else %}Needed by{% endif %} {% firstof item.needed_at item.next_airtime %}</p>{% endif %}
         </div>
         <div class="item-actions">
           <a class="button-link" href="{{ item.url }}">{{ item.action_label|default:'Review work' }}</a>
           {% for url in item.review_urls.values %}<a href="{{ url }}">Schedule review{% if item.review_urls|length > 1 %} {{ forloop.counter }}{% endif %}</a>{% endfor %}
         </div>
       </article>
-    {% empty %}<p class="muted">{% if group.waiting %}No jobs running.{% else %}You’re caught up.{% endif %}</p>{% endfor %}
+    {% endfor %}
   </section>
-  {% endfor %}
+  {% empty %}<p>You’re caught up.</p>{% endfor %}
 {% endif %}
 {% endblock %}

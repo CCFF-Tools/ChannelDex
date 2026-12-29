@@ -14,14 +14,16 @@ from django.core.exceptions import ValidationError
 from django.contrib import messages
 from django.core.signing import BadSignature, TimestampSigner
 from django.db import IntegrityError, transaction
+from django.http import HttpResponseBadRequest
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
 
 from .models import Episode, Occurrence, RecurrenceSlot, Show, Station, WeeklyEpisodeAssignment
-from .services import active_premiere_slot, audit, materialize_assignment, occurrences_for_cycle, pending_episode_sort_key
+from .services import active_premiere_slot, audit, eligible_premieres, suggested_pending_episode, materialize_assignment, occurrences_for_cycle, pending_episode_sort_key
 from .active_station import resolve_active_station
 
 
+_CHOICE = TimestampSigner(salt="pubtv-dated-reservation")
 _SIGNER = TimestampSigner(salt="pubtv-bulk-premiere-planner")
 
 
@@ -136,9 +138,32 @@ def _ordered_episodes(show, episode_ids):
     by_id = {episode.pk: episode for episode in episodes}
     if len(by_id) != len(ids) or any(by_id[pk].status != "pending" for pk in ids):
         raise ValidationError("Bulk premiere planning only accepts pending episodes from this show.")
-    if WeeklyEpisodeAssignment.objects.filter(show=show, episode_id__in=ids, selection_type="premiere").exists():
+    if eligible_premieres(show).filter(pk__in=ids).count() != len(ids):
         raise ValidationError("An episode already has a confirmed premiere assignment and cannot be planned again.")
     return [by_id[pk] for pk in ids]
+
+
+def _replacement_snapshot(assignments, *, lock=False):
+    """Bind a replacement to the actual automatic showings the operator reviewed."""
+    ids = [item.pk for item in assignments if item]
+    if not ids:
+        return {}
+    plays = Occurrence.objects.filter(weekly_assignment_id__in=ids).order_by("starts_at", "pk")
+    if lock:
+        plays = plays.select_for_update()
+    replacements = {}
+    for play in plays:
+        if play.is_exception or play.status != "planned":
+            raise ValidationError(
+                "This automatic repeat has an individual change. Check its showings before replacing it."
+            )
+        replacements.setdefault(str(play.weekly_assignment_id), []).append({
+            "id": play.pk, "revision": play.revision, "asset": play.asset_id, "episode": play.episode_id,
+            "start": play.starts_at.isoformat(), "length": play.planned_duration_seconds,
+            "label": play.display_label, "time": timezone.localtime(play.starts_at).strftime("%a %b %-d, %Y · %-I:%M %p"),
+            "recorded": play.uploaded_revisions.exists() or play.airing_evidence.exists(),
+        })
+    return replacements
 
 
 def build_bulk_premiere_preview(*, show, episode_ids, first_premiere_date):
@@ -157,6 +182,7 @@ def build_bulk_premiere_preview(*, show, episode_ids, first_premiere_date):
     if any(assignment and not assignment.is_automatic_carry_forward for assignment in occupied):
         raise ValidationError("One or more proposed premiere cycles has an explicit episode or No program choice and cannot be replaced in bulk.")
 
+    replacements = _replacement_snapshot(occupied)
     occurrences = []
     for episode, premiere_date in zip(episodes, dates):
         # The date must resolve to exactly one active premiere slot.  This is
@@ -184,10 +210,12 @@ def build_bulk_premiere_preview(*, show, episode_ids, first_premiere_date):
         replaced = by_week.get(premiere_date - timedelta(days=premiere_date.weekday()))
         occurrences.append({"episode_id": episode.pk, "episode_title": episode.title, "premiere_date": premiere_date.isoformat(), "premiere_date_label": premiere_date.strftime("%A, %B %-d, %Y"), "week_start": (premiere_date - timedelta(days=premiere_date.weekday())).isoformat(), "occurrences": sorted(cycle, key=lambda item: (item["date"], item["time"])),
                             "replaces_assignment_id": replaced.pk if replaced else None,
+                            "replacements": replacements.get(str(replaced.pk), []) if replaced else [],
                             "replaces_episode_title": replaced.episode.title if replaced and replaced.episode else ""})
 
     fingerprint = _fingerprint(show, episodes, existing, slots, first_date=first_premiere_date, episode_ids=episode_ids)
-    payload = {"show_id": show.pk, "episode_ids": [episode.pk for episode in episodes], "first_premiere_date": first_premiere_date.isoformat(), "dates": [item["premiere_date"] for item in occurrences], "fingerprint": fingerprint}
+    payload = {"show_id": show.pk, "episode_ids": [episode.pk for episode in episodes], "first_premiere_date": first_premiere_date.isoformat(), "dates": [item["premiere_date"] for item in occurrences], "fingerprint": fingerprint,
+               "replacements": replacements}
     return {"show": show, "episodes": episodes, "cycles": occurrences, "fingerprint": fingerprint, "token": _SIGNER.sign_object(payload)}
 
 
@@ -196,6 +224,35 @@ def _load_preview(token):
         return _SIGNER.unsign_object(token, max_age=3600)
     except (BadSignature, ValueError, TypeError):
         raise ValidationError("This premiere proposal is invalid or expired; preview it again.")
+
+
+def _save_assignment(show, episode, premiere_date, prior, selection, actor, *, asset=None):
+    """Called only inside a locked, signed confirmation."""
+    if prior:
+        prior.state = "superseded"
+        prior.save(update_fields=["state"])
+    assignment = WeeklyEpisodeAssignment(show=show, week_start=premiere_date - timedelta(days=premiere_date.weekday()), premiere_date=premiere_date, episode=episode, selection_type=selection)
+    assignment.full_clean()
+    assignment.save()
+    if prior:
+        prior.superseded_by = assignment
+        prior.full_clean()
+        prior.save(update_fields=["superseded_by"])
+        old_occurrences = list(Occurrence.objects.select_for_update().filter(
+            weekly_assignment=prior, status="planned",
+        ))
+        for occurrence in old_occurrences:
+            occurrence.status = "rescheduled"
+            occurrence.reason = f"Automatic carry-forward replaced by reviewed plan {assignment.pk}."
+            occurrence.save(update_fields=["status", "reason", "revision"])
+            occurrence.refresh_from_db(fields=["revision"])
+            audit("reschedule", "Occurrence", occurrence,
+                  f"Automatic carry-forward replaced; history retained for assignment {prior.pk}", actor)
+        audit("supersede", "WeeklyEpisodeAssignment", prior,
+              f"Automatic carry-forward replaced by assignment {assignment.pk}", actor)
+    materialize_assignment(assignment, initial_asset=asset)
+    audit("create", "WeeklyEpisodeAssignment", assignment, f"{selection} planned on {premiere_date}", actor)
+    return assignment
 
 
 @transaction.atomic
@@ -222,33 +279,12 @@ def confirm_bulk_premiere_plan(*, token, actor="owner"):
     replaced = [by_week.get(d - timedelta(days=d.weekday())) for d in dates]
     if any(assignment and not assignment.is_automatic_carry_forward for assignment in replaced):
         raise ValidationError("A proposed premiere cycle now has an explicit episode or No program choice; nothing was changed.")
+    if _replacement_snapshot(replaced, lock=True) != payload.get("replacements", {}):
+        raise ValidationError("The automatic repeat changed after preview. Check the showings again.")
     created = []
     try:
         for episode, premiere_date, prior in zip(episodes, dates, replaced):
-            if prior:
-                prior.state = "superseded"
-                prior.save(update_fields=["state"])
-            assignment = WeeklyEpisodeAssignment(show=show, week_start=premiere_date - timedelta(days=premiere_date.weekday()), premiere_date=premiere_date, episode=episode, selection_type="premiere")
-            assignment.full_clean()
-            assignment.save()
-            if prior:
-                prior.superseded_by = assignment
-                prior.full_clean()
-                prior.save(update_fields=["superseded_by"])
-                old_occurrences = list(Occurrence.objects.select_for_update().filter(
-                    weekly_assignment=prior, status="planned",
-                ))
-                for occurrence in old_occurrences:
-                    occurrence.status = "rescheduled"
-                    occurrence.reason = f"Automatic carry-forward replaced by reviewed bulk premiere plan {assignment.pk}."
-                    occurrence.save(update_fields=["status", "reason", "revision"])
-                    occurrence.refresh_from_db(fields=["revision"])
-                    audit("reschedule", "Occurrence", occurrence,
-                          f"Automatic carry-forward replaced; history retained for assignment {prior.pk}", actor)
-                audit("supersede", "WeeklyEpisodeAssignment", prior,
-                      f"Automatic carry-forward replaced by assignment {assignment.pk}", actor)
-            materialize_assignment(assignment)
-            audit("create", "WeeklyEpisodeAssignment", assignment, f"Bulk premiere planned: {episode.title} on {premiere_date}", actor)
+            assignment = _save_assignment(show, episode, premiere_date, prior, "premiere", actor)
             created.append(assignment)
     except IntegrityError as exc:
         raise ValidationError("A proposed premiere cycle was occupied while confirming; nothing was changed.") from exc
@@ -258,7 +294,7 @@ def confirm_bulk_premiere_plan(*, token, actor="owner"):
 def bulk_premiere_planner(request, show_id):
     station = resolve_active_station(request)
     show = get_object_or_404(Show, pk=show_id, station=station)
-    episodes = list(show.episodes.filter(status="pending", archived_at__isnull=True).prefetch_related("deliveries"))
+    episodes = list(eligible_premieres(show).prefetch_related("deliveries"))
     episodes.sort(key=pending_episode_sort_key)
     selected_ids = request.POST.getlist("episode_ids") or request.GET.getlist("episode_ids")
     if selected_ids:
@@ -284,12 +320,12 @@ def bulk_premiere_planner(request, show_id):
                     raise ValidationError("This premiere proposal belongs to another show.")
                 created = confirm_bulk_premiere_plan(token=request.POST.get("preview_token", ""))
             except (ValidationError, Show.DoesNotExist) as exc:
-                context["error"] = str(exc)
+                context["error"] = " ".join(exc.messages) if isinstance(exc, ValidationError) else str(exc)
                 return render(request, "pubtv/bulk_premiere_planner.html", context, status=400)
             first_created = min(created, key=lambda assignment: assignment.premiere_date)
             messages.success(
                 request,
-                f"Planned {len(created)} premiere cycle{'s' if len(created) != 1 else ''}; review starts in the scheduled-items week view.",
+                f"Planned {len(created)} premiere cycle{'s' if len(created) != 1 else ''}; check the showings in Scheduled content.",
             )
             return redirect(
                 f"/schedule/?mode=week&date={first_created.premiere_date.isoformat()}&view=schedule"
@@ -297,7 +333,107 @@ def bulk_premiere_planner(request, show_id):
         try:
             proposal = build_bulk_premiere_preview(show=show, episode_ids=request.POST.getlist("episode_ids"), first_premiere_date=date.fromisoformat(request.POST.get("first_premiere_date", "")))
         except (ValueError, ValidationError) as exc:
-            context["error"] = str(exc)
+            context["error"] = " ".join(exc.messages) if isinstance(exc, ValidationError) else str(exc)
         else:
             context["proposal"] = proposal
     return render(request, "pubtv/bulk_premiere_planner.html", context)
+
+
+def _reservation(show, day, choice, *, lock=False):
+    _active_premiere_dates(show, day, 1)
+    first = day - timedelta(days=day.weekday())
+    assignments = list(show.weekly_assignments.order_by("week_start", "pk"))
+    prior = next((a for a in assignments if a.week_start == first), None)
+    if prior and not prior.is_automatic_carry_forward:
+        raise ValidationError("This time already has a decision. Open Scheduled content to review it.")
+    episode = None
+    if choice == "none":
+        selection = "none"
+    else:
+        selection, _, key = choice.partition(":")
+        if not key.isdecimal() or len(key) > 18 or selection not in ("premiere", "rerun"):
+            raise ValidationError("Choose an episode, a rerun or No program.")
+        if selection == "premiere":
+            episode = _ordered_episodes(show, [key])[0]
+        else:
+            episode = show.episodes.filter(pk=key, status="previously_scheduled", archived_at=None).first()
+            if not episode:
+                raise ValidationError("Choose a previously scheduled episode of this show for a rerun.")
+    episodes = [episode] if episode else []
+    fingerprint = _fingerprint(
+        show, episodes, assignments, show.slots.order_by("pk"), first_date=day,
+        episode_ids=[item.pk for item in episodes],
+    )
+    payload = {"show": show.pk, "station": show.station_id, "day": day.isoformat(),
+               "choice": choice, "fingerprint": fingerprint,
+               "replacements": _replacement_snapshot([prior], lock=lock).get(str(prior.pk), []) if prior else []}
+    proposed = WeeklyEpisodeAssignment(show=show, episode=episode, week_start=first,
+                                        premiere_date=day, selection_type=selection)
+    # A single catalog version can be reviewed here. Multiple versions require
+    # a deliberate choice in the video picker before preparing the schedule.
+    assets = []
+    if episode:
+        available = episode.assets.filter(station=show.station).order_by("pk")
+        assets = list((available.select_for_update() if lock else available)[:2])
+    asset = assets[0] if len(assets) == 1 else None
+    if asset:
+        payload["video"] = [asset.pk, asset.file_name, asset.kind, asset.version, asset.runtime_seconds,
+                            hashlib.sha256((asset.local_path + asset.content_identity).encode()).hexdigest()]
+    return proposed, prior, payload, asset
+
+
+@transaction.atomic
+def _confirm_reservation(show, day, token):
+    payload = _CHOICE.unsign_object(token, max_age=3600)
+    locked = Show.objects.select_for_update().get(pk=show.pk, station=show.station, archived_at=None)
+    list(locked.slots.select_for_update())
+    list(locked.weekly_assignments.select_for_update())
+    key = payload["choice"].partition(":")[2]
+    if key:
+        list(locked.episodes.select_for_update().filter(pk=key))
+    plan, prior, expected, asset = _reservation(locked, day, payload["choice"], lock=True)
+    if expected != payload:
+        raise ValidationError("The plan changed. Review the current showings before confirming.")
+    return _save_assignment(locked, plan.episode, day, prior, plan.selection_type, "owner", asset=asset)
+
+
+def choose_content(request, show_id):
+    """Make one explicit decision with the exact linked showings visible before saving."""
+    station = resolve_active_station(request)
+    show = get_object_or_404(Show, pk=show_id, station=station, archived_at=None)
+    try:
+        day = date.fromisoformat(request.GET.get("first_premiere_date", ""))
+        if day.year < 1900 or day.year > 9998:
+            raise ValueError
+    except ValueError:
+        return HttpResponseBadRequest("Open the reservation again from Schedule to choose its date.")
+    slot = active_premiere_slot(show, day)
+    context = {"show": show, "day": day, "slot": slot}
+    if request.method == "POST":
+        try:
+            if request.POST.get("action") == "confirm":
+                saved = _confirm_reservation(show, day, request.POST.get("token", ""))
+                label = saved.episode.title if saved.episode else "No program"
+                messages.success(request, f"{show.title} · {label} saved for {day:%b %-d} and its repeats.")
+                return redirect(f"/schedule/?mode=week&date={day}&view=schedule")
+            plan, prior, payload, asset = _reservation(show, day, request.POST.get("choice", ""))
+            context.update(plan=plan, prior=prior, video=asset, replacements=payload["replacements"], plays=occurrences_for_cycle(plan),
+                           token=_CHOICE.sign_object(payload))
+        except ValidationError as exc:
+            context["error"] = " ".join(exc.messages)
+        except (BadSignature, IntegrityError, Show.DoesNotExist):
+            context["error"] = "This preview expired or changed. Check your selection and preview again."
+    if "plan" not in context:
+        suggestion = suggested_pending_episode(show, day)
+        episodes = sorted(eligible_premieres(show).prefetch_related("deliveries"), key=pending_episode_sort_key)
+        selected = request.GET.get("episode")
+        context.update(
+            episodes=episodes,
+            suggested=next((e for e in episodes if str(e.pk) == selected), suggestion),
+            reruns=show.episodes.filter(archived_at=None, status="previously_scheduled").order_by("title"),
+            booked=show.weekly_assignments.filter(selection_type="premiere", episode__status="pending")
+                       .select_related("episode").order_by("week_start"),
+            occupied=show.weekly_assignments.filter(week_start=day - timedelta(days=day.weekday()),
+                                                     is_automatic_carry_forward=False).first(),
+        )
+    return render(request, "choose_content.html", context, status=400 if context.get("error") else 200)

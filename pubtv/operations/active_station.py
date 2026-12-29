@@ -67,14 +67,14 @@ def workspace_safe_url(value, fallback="/"):
         collection = "/library/"
     elif re.fullmatch(r"/(shows|episodes)/\d+/(archive|restore)/", parsed.path):
         collection = "/library/"
-    elif re.fullmatch(r"/schedule/cycles/\d+/.*", parsed.path):
+    elif re.fullmatch(r"/schedule/(cycles|choose)/\d+/.*", parsed.path):
         collection = "/schedule/"
     elif re.fullmatch(r"/shows/\d+/(edit/|premieres/|slots/|slots/length/)?", parsed.path):
         collection = "/schedule/" if any(parse_qs(parsed.query).get(key) for key in ("date", "mode")) else "/library/"
     elif re.fullmatch(r"/episodes/\d+/(edit/|duplicate/|workflow/new/)?", parsed.path): collection = "/library/"
     elif re.fullmatch(r"/settings/devices/\d+/(edit/)?", parsed.path): collection = "/settings/devices/"
     elif re.fullmatch(r"/occurrences/\d+/(edit/|preparation/|programming/|airing/)?", parsed.path): collection = "/schedule/"
-    elif re.fullmatch(r"/slots/\d+/edit/", parsed.path): collection = "/schedule/recurring/"
+    elif re.fullmatch(r"/slots/(new|\d+/edit)/", parsed.path): collection = "/schedule/recurring/"
     elif re.fullmatch(r"/assets/\d+/(edit/|transfers/new/|transfers/\d+/edit/)", parsed.path): collection = "/library/"
     elif re.fullmatch(r"/media/intake/saved/\d+/", parsed.path): collection = "/library/"
     elif parsed.path.startswith("/media/assets/"): collection = "/library/"

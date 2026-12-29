@@ -45,6 +45,7 @@ urlpatterns = [
     path("schedule/recurring/", views.reserved_schedule, name="reserved-schedule"),
     path("shows/", workspace_routes.entrance("/library/"), name="show-list"),
     path("shows/<int:show_id>/", views.show_detail, name="show-detail"),
+    path("schedule/choose/<int:show_id>/", premiere_planning.choose_content, name="choose-content"),
     path("shows/<int:show_id>/premieres/", premiere_planning.bulk_premiere_planner, name="bulk-premiere-planner"),
     path("shows/<int:show_id>/edit/", views.show_edit, name="show-edit"),
     path("shows/<int:show_id>/episodes/queue/", views.episode_queue_reorder, name="episode-queue-reorder"),

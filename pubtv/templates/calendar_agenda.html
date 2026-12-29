@@ -1,11 +1,11 @@
 {% extends "base.html" %}
 {% block page_title %}{{ title }} · ChannelDex{% endblock %}
 {% block content %}
-<div class="page-heading"><p class="eyebrow">Schedule</p><h1>{{ title }}</h1><p class="lede">An accessible list of upcoming planned items. A planned or prepared item is still distinct from evidence that it aired.</p></div>
+<div class="page-heading"><p class="eyebrow">Schedule</p><h1>{{ title }} from {{ selected_date|date:'M j, Y' }}</h1><p class="lede">An accessible list of upcoming planned items. A planned or prepared item is still distinct from evidence that it aired.</p></div>
 {% if alerts %}<aside class="alerts"><strong>Warnings</strong>{% for alert in alerts %}<p>{{ alert }}</p>{% endfor %}</aside>{% endif %}
 {% regroup occurrences by starts_at|date:'Y-m-d' as days %}
 {% for day in days %}
   <h2>{{ day.grouper }}</h2>
-  {% for o in day.list %}<article class="list-card agenda-item"><div><strong>{{ o.starts_at|date:'g:i a' }}</strong> · <span class="badge">{{ o.schedule_context }}</span> · {{ o.get_item_type_display }} · {{ o.display_label }} · {{ o.readiness.label }}</div><div class="item-actions"><a class="button-link primary" href="{% url 'occurrence-workbench' o.pk %}">Open workbench</a><a class="button-link" href="{% url 'occurrence-edit' o.pk %}">Edit plan</a></div></article>{% endfor %}
-{% empty %}<div class="empty-state"><p>No upcoming planned items.</p><a class="button-link primary" href="{% url 'occurrence-create' %}">Add to schedule</a></div>{% endfor %}
+  {% for o in day.list %}<article class="list-card agenda-item" id="play-{{ o.pk }}" tabindex="-1"><div><strong>{{ o.starts_at|date:'g:i a' }}</strong> · <span class="badge">{{ o.schedule_context }}</span> · {{ o.get_item_type_display }} · {{ o.display_label }} · {% include "play_status.html" with play=o %}</div><div class="item-actions"><a class="button-link primary" href="{% url 'occurrence-workbench' o.pk %}?origin=agenda&amp;date={{ selected_date|date:'Y-m-d' }}&amp;days={{ request.GET.days|default:'7'|urlencode }}">Review item</a><a class="button-link" href="{% url 'occurrence-edit' o.pk %}">Edit plan</a></div></article>{% endfor %}
+{% empty %}<div class="empty-state"><p>No upcoming planned items.</p></div>{% endfor %}
 {% endblock %}

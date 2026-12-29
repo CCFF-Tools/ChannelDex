@@ -65,7 +65,7 @@ class NavigationTests(TestCase):
         response = self.client.get(reverse("dashboard"))
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, "Schedule")
-        self.assertContains(self.client.get(reverse("reserved-schedule")), "Recurring times")
+        self.assertContains(self.client.get(reverse("reserved-schedule")), "Upcoming show times")
         self.assertNotContains(response, "Record schedule upload")
         self.assertNotContains(response, reverse("upload-create"))
 

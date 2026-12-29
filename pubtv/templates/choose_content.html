@@ -1,0 +1,49 @@
+{% extends "base.html" %}
+{% block page_title %}Choose content · {{ show.title }}{% endblock %}
+{% block content %}
+<div class="media-editor">
+  <header class="page-heading">
+    <p class="eyebrow">Schedule / {{ show.title }}</p>
+    <h1>{% if plan %}Check showings{% else %}What plays {{ day|date:"l, M j" }}{% if slot %} at {{ slot.start_time|time:"g:i a" }}{% endif %}?{% endif %}</h1>
+  </header>
+  {% if error %}<p role="alert" class="form-errors">{{ error }}</p>{% endif %}
+  {% if plan %}
+    <section class="list-card">
+      <h2>{{ plan.episode.title|default:"No program" }}</h2>
+      {% if prior %}<p class="status-warning">Replaces the automatic repeat of {{ prior.episode.title }}. Earlier records are kept.</p>{% include "replaced_showings.html" %}{% endif %}
+      {% if plan.selection_type == 'none' %}
+        <p>Leave {{ day|date:"M j" }} at {{ slot.start_time|time:"g:i a" }} and all its repeats empty until the next premiere. Automatic repeats stop here.</p>
+      {% else %}
+        <ul>{% for play in plays %}<li>{{ play.starts_at|date:"D, M j, Y · g:i a" }} · {{ play.get_schedule_role_display }}</li>{% endfor %}</ul>
+        {% if video %}<p>Video for these showings · <strong>{{ video.file_name }}</strong> ({{ video.get_kind_display }}, {{ video.version }}). Preparation won’t start when you save.</p>
+        {% else %}<p>You can schedule now and choose a video later in Check week.</p>{% endif %}
+        {% if plan.selection_type == 'rerun' %}<p>This rerun leaves the new episode queue unchanged.</p>{% endif %}
+      {% endif %}
+    </section>
+    <form method="post" class="form-actions">{% csrf_token %}{% include "originating_station_field.html" %}
+      <input type="hidden" name="token" value="{{ token }}">
+      <button class="primary" name="action" value="confirm">{% if plan.episode %}Confirm showings{% else %}Confirm No program{% endif %}</button>
+      <a href="{{ request.get_full_path }}">Change choice</a>
+    </form>
+  {% elif not slot %}<p>This show has no premiere time on that date. <a href="{% url 'show-detail' show.pk %}">Check weekly times</a></p>
+  {% elif occupied %}<p>Already planned · {{ occupied.episode.title|default:"No program" }}</p>
+  {% else %}
+    <form method="post" class="stacked-form">{% csrf_token %}{% include "originating_station_field.html" %}
+      <fieldset><legend>Choose content</legend>
+        <h2>New episode</h2>
+        {% for item in episodes %}
+          <label class="media-option"><input type="radio" name="choice" required value="premiere:{{ item.pk }}"{% if item == suggested %} checked{% endif %}> {{ item.title }}{% if item.intended_premiere_date %} · Requested {{ item.intended_premiere_date|date:"M j, Y" }}{% endif %}</label>
+        {% empty %}<p>No new episodes are available for a first showing.</p>{% endfor %}
+        <a class="button-link" href="{% url 'connected-intake' %}?show={{ show.pk }}&amp;first_premiere_date={{ day|date:'Y-m-d' }}">Add media for this time</a>
+        {% if booked %}<details><summary>Already planned</summary>{% for assignment in booked %}<p>{{ assignment.episode.title }} · {{ assignment.premiere_date|default:assignment.week_start }}</p>{% endfor %}</details>{% endif %}
+        {% if reruns %}<h2>Rerun</h2>
+        {% for item in reruns %}<label class="media-option"><input type="radio" name="choice" required value="rerun:{{ item.pk }}"> {{ item.title }}</label>{% endfor %}{% endif %}
+        <h2>Leave this time empty</h2>
+        <label class="media-option"><input type="radio" name="choice" value="none" required> No program for this time and its repeats</label>
+      </fieldset>
+      <div class="form-actions"><button class="primary">Preview showings</button><a href="{% url 'bulk-premiere-planner' show.pk %}?first_premiere_date={{ day|date:'Y-m-d' }}">Plan multiple episodes</a></div>
+    </form>
+  {% endif %}
+  <p><a href="{% url 'schedule' %}?mode=week&amp;date={{ day|date:'Y-m-d' }}&amp;view=schedule">Back to scheduled content</a></p>
+</div>
+{% endblock %}

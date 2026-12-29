@@ -29,6 +29,10 @@ DELIVERY_GATES = ("nmg_bin_relationship", "schedule_bin_format", "schedule_bin_a
                   "ftp_promotion_recovery")
 
 
+class ActivationObservationError(ValueError):
+    """Evidence rejection with an operator-facing explanation."""
+
+
 def _preflight(batch: SchedulePublicationBatch):
     if batch.status == "cancelled":
         raise ValueError("Cancelled publications cannot be staged or activated")
@@ -245,30 +249,60 @@ def observe_activation(operation_id: int, *, evidence_file: str, actor="owner"):
         operation = ScheduleDeliveryOperation.objects.select_for_update().select_related(
             "publication_batch", "target", "artifact").get(pk=operation_id)
         if operation.state != "activation_acknowledged":
-            raise ValueError("An acknowledged activation is required")
+            raise ActivationObservationError(
+                "An acknowledged activation is required. Check the current delivery status.")
         if not evidence_file or not Path(evidence_file).is_file():
-            raise ValueError("Independent activation evidence file is required")
+            raise ActivationObservationError(
+                "Choose a local evidence file or paste the full path to an existing file.")
         try:
-            observation = json.loads(Path(evidence_file).read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
-            raise ValueError("Activation observation must be a readable JSON evidence file") from exc
-        if (not isinstance(observation, dict)
-                or observation.get("target_id") != operation.target_id
-                or observation.get("artifact_sha256") != operation.artifact.content_hash
-                or observation.get("schedule_path") != LOADSCH_PATH
-                or observation.get("status") != "observed_active"
-                or not observation.get("observed_at")
-                or observation.get("source") not in {"controller", "winlgx", "operator_observation"}):
-            raise ValueError("Activation evidence does not independently identify this target and BIN")
+            evidence_bytes = Path(evidence_file).read_bytes()
+        except OSError as exc:
+            raise ActivationObservationError(
+                "The evidence file could not be read. Check its location and read permissions.") from exc
+        try:
+            observation = json.loads(evidence_bytes.decode("utf-8"))
+        except (UnicodeError, json.JSONDecodeError) as exc:
+            raise ActivationObservationError(
+                "Choose a readable UTF-8 JSON evidence file. See Evidence file format.") from exc
+        if not isinstance(observation, dict):
+            raise ActivationObservationError(
+                "The evidence must contain a single JSON object. See Evidence file format.")
+        if observation.get("target_id") != operation.target_id:
+            raise ActivationObservationError(
+                "The evidence device ID (target_id) does not match this delivery. "
+                "Choose evidence from the selected device.")
+        if observation.get("artifact_sha256") != operation.artifact.content_hash:
+            raise ActivationObservationError(
+                "The evidence schedule fingerprint (artifact_sha256) does not match this delivery. "
+                "Obtain evidence for the reviewed BIN.")
+        if observation.get("schedule_path") != LOADSCH_PATH:
+            raise ActivationObservationError(
+                "The evidence schedule path (schedule_path) does not match the active schedule path "
+                "shown in this review. Check the active schedule on the selected device.")
+        if observation.get("status") != "observed_active":
+            raise ActivationObservationError(
+                "The evidence must confirm that the schedule is active (status observed_active). "
+                "Check the active schedule on the selected device.")
+        if not observation.get("observed_at"):
+            raise ActivationObservationError(
+                "The evidence is missing its observation time (observed_at). Obtain a timestamped observation.")
+        if observation.get("source") not in ("controller", "winlgx", "operator_observation"):
+            raise ActivationObservationError(
+                "The evidence source is unsupported. Use an independent controller, WinLGX, or operator observation.")
         try:
             observed_at = datetime.fromisoformat(str(observation["observed_at"]).replace("Z", "+00:00"))
         except (TypeError, ValueError) as exc:
-            raise ValueError("Activation evidence requires a valid ISO-8601 observation time") from exc
+            raise ActivationObservationError(
+                "The evidence requires a valid ISO-8601 observation time (observed_at). "
+                "See Evidence file format.") from exc
         if not timezone.is_aware(observed_at):
-            raise ValueError("Activation evidence observation time must include a UTC offset")
+            raise ActivationObservationError(
+                "The evidence observation time must include a UTC offset. Check the source timestamp.")
         if observed_at < operation.updated_at.replace(microsecond=0) or observed_at > timezone.now():
-            raise ValueError("Observation time must fall between device acknowledgement and now")
-        digest = sha256_file(evidence_file)
+            raise ActivationObservationError(
+                "Observation time must fall between device acknowledgement and now. "
+                "Obtain a current observation and check the source clock.")
+        digest = hashlib.sha256(evidence_bytes).hexdigest()
         ActivationEvidence.objects.create(
             publication_batch=operation.publication_batch, target=operation.target,
             status="activation_observed", evidence_hash=digest,

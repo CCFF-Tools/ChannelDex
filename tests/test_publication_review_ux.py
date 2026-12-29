@@ -350,6 +350,20 @@ class PublicationReviewUXTests(TestCase):
         self.assertNotContains(review, "Selected schedule changes saved for review")
         capture.assert_not_called()
 
+    def test_repeat_review_submission_keeps_exact_open_selection_only(self):
+        body = {"action": "create_publication", "target": self.device.pk,
+                "occurrences": [self.occurrence.pk], "workflow_mode": "selected_changes",
+                "reconciliation_mode": "preserve"}
+        first = self.client.post("/schedule/publish/", body)
+        self.assertEqual(self.client.post("/schedule/publish/", body).url, first.url)
+        batch = SchedulePublicationBatch.objects.get()
+        self.assertFalse(batch.delivery_operations.exists())
+        self.occurrence.label = "Changed play"
+        self.occurrence.save()
+        self.assertNotEqual(self.client.post("/schedule/publish/", body).url, first.url)
+        self.assertEqual(SchedulePublicationBatch.objects.count(), 2)
+        self.assertFalse(PublicationJob.objects.exists())
+
     def test_premiere_and_replay_share_one_video_choice_and_keep_the_device(self):
         start = timezone.now().replace(hour=16, minute=0, second=0, microsecond=0) + timedelta(days=7)
         day = start.date()

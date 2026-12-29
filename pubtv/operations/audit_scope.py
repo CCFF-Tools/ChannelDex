@@ -1,5 +1,7 @@
 """Resolve an audit record's owner through forward domain relationships."""
 from django.apps import apps
+from django.core.exceptions import FieldDoesNotExist, ObjectDoesNotExist
+from django.db.models import ForeignKey
 
 
 def audit_object(entity, entity_id, registry=apps):
@@ -10,6 +12,23 @@ def audit_object(entity, entity_id, registry=apps):
     except LookupError:
         return None
     return model.objects.filter(pk=entity_id).first()
+
+
+def _forward_related(obj, names):
+    for name in names:
+        try:
+            field = obj._meta.get_field(name)
+        except FieldDoesNotExist:
+            continue
+        # A scalar such as MediaAsset.asset_id does not identify a relation.
+        if not isinstance(field, ForeignKey) or getattr(obj, field.attname) is None:
+            continue
+        try:
+            related = getattr(obj, field.name)
+        except ObjectDoesNotExist:
+            continue
+        if related is not None:
+            yield related
 
 
 def station_id_for(obj, seen=None):
@@ -32,13 +51,13 @@ def station_id_for(obj, seen=None):
     if getattr(obj, 'station_id', None):
         return obj.station_id
     # Forward ownership only; never infer a channel from the current session.
-    for name in ('show', 'episode', 'occurrence', 'asset', 'device', 'target',
+    relations = ('show', 'episode', 'occurrence', 'asset', 'device', 'target',
                  'upload', 'batch', 'publication_batch', 'preparation_batch',
-                 'preparation_item', 'item', 'assignment', 'delivery'):
-        if getattr(obj, name + '_id', None):
-            station_id = station_id_for(getattr(obj, name), seen)
-            if station_id:
-                return station_id
+                 'preparation_item', 'item', 'assignment', 'delivery')
+    for related in _forward_related(obj, relations):
+        station_id = station_id_for(related, seen)
+        if station_id:
+            return station_id
     return None
 
 
@@ -53,9 +72,10 @@ def episode_ids_for(obj, seen=None):
     if obj._meta.model_name == 'episode':
         return {obj.pk}
     result = set()
-    for name in ('episode', 'occurrence', 'asset', 'assignment', 'preparation_item', 'item', 'batch', 'publication_batch', 'upload'):
-        if getattr(obj, name + '_id', None):
-            result.update(episode_ids_for(getattr(obj, name), seen))
+    forward = ('episode', 'occurrence', 'asset', 'assignment', 'preparation_item', 'item',
+               'batch', 'publication_batch', 'upload')
+    for related in _forward_related(obj, forward):
+        result.update(episode_ids_for(related, seen))
     relations = {'uploadedschedulerevision': 'occurrences', 'preparationbatch': 'items',
                  'schedulepublicationbatch': 'occurrence_selections', 'delivery': 'episodes'}
     relation = relations.get(obj._meta.model_name)

@@ -519,6 +519,8 @@ class Occurrence(models.Model):
     @property
     def actual_runtime_seconds(self):
         """Return recorded media runtime, never the reserved slot duration."""
+        if self.item_type == "live":
+            return None
         if self.episode and self.episode.runtime_seconds is not None:
             return self.episode.runtime_seconds
         if self.asset and self.asset.runtime_seconds is not None:

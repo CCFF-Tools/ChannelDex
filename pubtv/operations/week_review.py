@@ -44,9 +44,45 @@ def no_program_windows(station, start, end):
     return windows
 
 
+def link_reservations(station, capacity):
+    """Resolve unfilled times to their actual premiere, including the previous week's repeats."""
+    from .models import RecurrenceSlot
+    by_show = {}
+    for slot in RecurrenceSlot.objects.filter(station=station, is_premiere=True, show__archived_at=None):
+        by_show.setdefault(slot.show_id, []).append(slot)
+    if not capacity:
+        return
+    zone = ZoneInfo(station.timezone)
+    first = capacity[0]["date"] - timedelta(days=14)
+    assignments = {(item.show_id, item.week_start): item for item in
+                   WeeklyEpisodeAssignment.objects.filter(show__station=station,
+                       week_start__range=(first, capacity[-1]["date"]))}
+    for day in capacity:
+        for row in day["intervals"]:
+            show_id = row.get("reserved_show_id")
+            if row.get("item") or show_id not in by_show:
+                continue
+            for offset in range(8):
+                date_ = day["date"] - timedelta(days=offset)
+                slot = active_premiere_slot(None, date_, slots=by_show[show_id])
+                if not slot:
+                    continue
+                starts = datetime.combine(date_, slot.start_time, zone)
+                if starts <= row["start"] < starts + timedelta(days=7):
+                    prior = assignments.get((show_id, date_ - timedelta(days=date_.weekday())))
+                    if not prior:
+                        row["choice_date"] = date_
+                    elif prior.selection_type == "none":
+                        row["no_program"] = True
+                    else:
+                        row["assigned_cycle"] = prior
+                    break
+
+
 def planned_columns(station, selected, occurrences, capacity):
     """Keep detailed gaps, unassigned reservations and intentional returns visible."""
     zone = ZoneInfo(station.timezone)
+    link_reservations(station, capacity)
     no_program = no_program_windows(station, selected, selected + timedelta(days=7))
     from .models import RecurrenceSlot
     slots = list(RecurrenceSlot.objects.filter(station=station).select_related("show"))
@@ -64,7 +100,7 @@ def planned_columns(station, selected, occurrences, capacity):
             if row["status"] == "available":
                 row["label"] = "Nothing scheduled"
             elif row["status"] == "reserved":
-                row["label"] = "Show slot · choose an episode"
+                row["label"] = "Show slot · review exception" if row.get("assigned_cycle") else "Show slot · choose an episode"
                 for slot in slots:
                     # ``calendar_capacity`` clips cross-midnight reservations
                     # to the current day.  Check both possible local dates so
@@ -96,8 +132,18 @@ def week_review(request):
         selected = date.fromisoformat(request.GET["date"]) if request.GET.get("date") else timezone.localdate()
     except ValueError:
         return HttpResponseBadRequest("Invalid date")
+    focus_date = selected
     selected -= timedelta(days=selected.weekday())
-    context = {"selected_date": selected, "week_end": selected + timedelta(days=6),
+    origin = request.GET.get("origin", "week")
+    if origin not in {"week", "day", "recurring", "agenda"}:
+        origin = "week"
+    try:
+        days = min(max(int(request.GET.get("days", "7")), 1), 31)
+    except ValueError:
+        days = 7
+    context = {"focus_date": focus_date, "origin": origin, "days": days,
+               "view_mode": "schedule" if request.GET.get("view") in ("schedule", "scheduled") else "capacity",
+               "selected_date": selected, "week_end": selected + timedelta(days=6),
                "station": station, "week_columns": [], "rows": [], "warnings": []}
     if station is None:
         return render(request, "week_review.html", context)
@@ -118,19 +164,35 @@ def week_review(request):
         occurrence_revision=F("occurrence__revision"),
         **({"upload__device": target} if target else {}),
     ).values_list("occurrence_id", flat=True))
-    from .schedule_preparation import media_readiness
+    from .video_status import set_play_status
+    from .publication_workspace import pending_reviews
+    set_play_status(station, occurrences, target)
+    reviews = pending_reviews(station, occurrences)
+    shared = {}
+    shown_reviews = set()
     for item in occurrences:
         item.readiness = preparation_readiness(item)
         item.upload_covered = item.pk in covered
-        item.review_preparation = (media_readiness(item.asset, target)["label"] if target and item.item_type != "live"
-                                   else "Live entry · check programming" if item.item_type == "live"
-                                   else "Choose a destination to check media readiness")
-        item.cycle_delivery_supported = bool(item.weekly_assignment_id and item.episode_id)
+        item.reviews = [review for device, review in reviews.get(item.pk, {}).items()
+                        if item.item_type != "live" and (target is None or device == target.pk)
+                        and review.pk not in shown_reviews]
+        shown_reviews.update(review.pk for review in item.reviews)
+        item.review_preparation = (item.readiness["label"] if item.item_type == "live"
+            else " · ".join(state["label"] for state in item.video_states)
+            or ("Waiting for media" if not item.asset_id else "Video selected · preparation unconfirmed"))
+        if item.asset_id and item.video_states:
+            shared.setdefault(item.asset_id, []).append(item)
+        item.cycle_delivery_supported = bool(item.item_type != "live" and item.weekly_assignment_id and item.episode_id)
         # A fixed reservation is not evidence of the actual media runtime.
         # For media-bearing items, preserve an unknown value when the recorded
         # runtime is absent; zero remains a deliberate recorded runtime.
-        runtime = item.asset.runtime_seconds if item.asset_id else item.episode.runtime_seconds if item.episode_id else item.planned_duration_seconds
-        item.runtime_unknown = runtime is None
+        item.runtime_unknown = (item.item_type != "live" and (item.asset_id or item.episode_id)
+                                and item.actual_runtime_seconds is None)
+    for plays in shared.values():
+        first = plays[0]
+        first.shared_times = [play.starts_at for play in plays]
+        for play in plays[1:]:
+            play.shared_with = first.pk
     warnings = []
     for kind, first, second in schedule_alerts(occurrences):
         warnings.append({"item": first, "text": f"Overlap with {second.display_label}" if kind == "overlap"

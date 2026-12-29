@@ -5,7 +5,7 @@ from zoneinfo import ZoneInfo
 from django.utils import timezone
 
 from .models import Occurrence, WeeklyEpisodeAssignment
-from .services import occurrences_for_cycle, pending_episode_sort_key
+from .services import eligible_premieres, occurrences_for_cycle, pending_episode_sort_key
 
 
 def project_episode_schedule(show, start_date, end_date):
@@ -22,6 +22,7 @@ def project_episode_schedule(show, start_date, end_date):
         status="planned", episode__isnull=False, episode__archived_at__isnull=True,
     ).select_related("episode", "recurrence_slot").order_by("starts_at", "pk"))
     pending = sorted(show.episodes.filter(status="pending", archived_at__isnull=True), key=pending_episode_sort_key)
+    eligible = set(eligible_premieres(show).values_list('pk', flat=True))
     suggestions = []
     if show.archived_at:
         return {"plays": plays, "suggestions": [], "pending": pending}
@@ -51,9 +52,9 @@ def project_episode_schedule(show, start_date, end_date):
         if local_start < timezone.now() or local_start in occupied_starts:
             continue
         # A producer's specific future date is not pulled earlier to fill a gap.
-        dated = [item for item in pending if item.pk not in used_pending and item.intended_premiere_date == day]
+        dated = [item for item in pending if item.pk in eligible and item.pk not in used_pending and item.intended_premiere_date == day]
         episode = dated[0] if dated else next((item for item in pending
-            if item.pk not in used_pending and item.intended_premiere_date is None), None)
+            if item.pk in eligible and item.pk not in used_pending and item.intended_premiere_date is None), None)
         if episode is None:
             continue
         candidate = WeeklyEpisodeAssignment(show=show, episode=episode, week_start=week,

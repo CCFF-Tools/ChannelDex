@@ -8,28 +8,34 @@
     <h1>{% if complete %}Media saved{% elif reviewing %}Confirm media{% else %}Review media{% endif %}</h1>
     {% if not complete and not reviewing %}<p class="lede">Check the catalog details. You can schedule a showing now or return to it later.</p>{% endif %}
   </div>
-  {% if error %}<p class="errorlist" role="alert">{{ error }}</p>{% endif %}
+  {% if error %}<p class="errorlist" role="alert">{{ error }} <a href="{% url 'connected-intake-draft' draft.token %}">Reload saved draft</a></p>{% endif %}
   {% if complete %}
+    {% if first_date %}<p class="message">Scheduled from {{ first_date }}. Check the showings and any preparation still needed.</p>{% endif %}
     {% for review in schedule_reviews %}{% if review.batch %}
       <article class="review-step">
         <h2>{{ review.batch.target.name }} · Week of {{ review.week }}</h2>
         <p>{{ review.plays }} scheduled showing{{ review.plays|pluralize }} · {{ review.batch.get_status_display }}</p>
-        <a class="button-link primary" href="{% url 'schedule-publish' %}?batch={{ review.id }}">Open schedule review</a>
+        <a class="button-link primary" href="{% url 'schedule-publish' %}?batch={{ review.id }}">Review for approval</a>
       </article>
     {% endif %}{% endfor %}
     {% for result in results %}
       <article class="list-card">
-        {% if not result.created %}<strong>Existing media reused.</strong>{% endif %}
-        {% for episode in result.episodes %}<a href="{% url 'episode-detail' episode.pk %}">Open episode · {{ episode.title }}</a>{% if not forloop.last %} · {% endif %}{% empty %}<a href="{% url 'library' %}?view=reusable">Open reusable media</a>{% endfor %}
+        {% if result.reusable %}<h2>{{ result.asset.file_name }}</h2>{% endif %}
+        {% if result.attached %}<p>File attached to the existing item.</p>{% elif not result.created %}<p>Existing media reused.</p>{% endif %}
+        {% for episode in result.episodes %}<a href="{% url 'episode-detail' episode.pk %}">Open episode · {{ episode.title }}</a>{% if not forloop.last %} · {% endif %}{% endfor %}
+        {% if result.reusable %}<p><a href="{% url 'library' %}?view=reusable#asset-{{ result.asset.pk }}">Open reusable media · {{ result.asset.file_name }}</a></p>{% endif %}
         {% if result.batch_id %}<p><a href="{% url 'media-queue' %}?batch={{ result.batch_id }}#batch-{{ result.batch_id }}">Check preparation</a></p>
-        {% elif result.asset_id and targets %}<p>No preparation started. <a href="{% url 'connected-intake' %}?asset={{ result.asset_id }}">Prepare this file</a></p>
+        {% elif result.reusable and not result.file_available %}
+          {% if result.has_file_reference %}<p>File can’t be found. <a href="{% url 'library' %}?view=reusable#locate-asset-{{ result.asset.pk }}">Locate file</a></p>
+          {% else %}<p>No file attached. <a href="{% url 'connected-intake' %}?attach={{ result.asset.pk }}">Attach file</a></p>{% endif %}
+        {% elif result.file_available and targets %}<p>No preparation started. <a href="{% url 'connected-intake' %}?asset={{ result.asset_id }}">Prepare this file</a></p>
         {% else %}<p>No preparation started. You can prepare this media later from the Library.</p>{% endif %}
         {% if result.republication_occurrence_ids %}<div><strong>Replacement follow-up:</strong> prepare this version first, then change each affected play and review it again.
           <ul>{% for occurrence_id in result.republication_occurrence_ids %}<li><a href="{% url 'occurrence-workbench' occurrence_id %}">Review affected planned play {{ occurrence_id }}</a></li>{% endfor %}</ul></div>{% endif %}
       </article>
     {% endfor %}
     <div class="action-bar">
-      {% if first_date %}<a class="button-link{% if not schedule_reviews %} primary{% endif %}" href="{% url 'schedule' %}?date={{ first_date }}&amp;view=schedule">View scheduled showings</a>{% else %}<a class="button-link primary" href="{% url 'library' %}">Back to Library</a>{% endif %}
+      {% if first_date %}<a class="button-link{% if not schedule_reviews %} primary{% endif %}" href="{% url 'schedule' %}?date={{ first_date }}&amp;view=schedule">View scheduled showings</a>{% elif reusable_return_id %}<a class="button-link primary" href="{% url 'library' %}?view=reusable#asset-{{ reusable_return_id }}">Back to reusable media</a>{% else %}<a class="button-link primary" href="{% url 'library' %}">Back to Library</a>{% endif %}
       <a class="button-link" href="{% url 'connected-intake' %}">Add more media</a>
       <a href="{% url 'work' %}">Back to Work</a>
     </div>
@@ -39,7 +45,7 @@
         {% for row in rows %}
           <article>
             <h2>{% if row.kind == 'episode' %}{{ row.show_name }} · {{ row.metadata.episode_title }}{% else %}{{ row.metadata.asset_name }}{% endif %}</h2>
-            <p>{% if row.duplicate_action == 'reuse' %}Reuse the existing record{% elif row.duplicate_action == 'new_version' %}Save a corrected version and keep the earlier record{% elif row.metadata.episode_id %}Add a file to this episode{% elif row.kind == 'episode' %}Create an episode{% else %}Add reusable media{% endif %}{% if row.file.name %} · {{ row.file.name }}{% endif %}</p>
+            <p>{% if row.attachment %}Attach the first file to this existing item{% elif row.duplicate_action == 'reuse' %}Reuse the existing record{% elif row.duplicate_action == 'new_version' %}Save a corrected version and keep the earlier record{% elif row.metadata.episode_id %}Add a file to this episode{% elif row.kind == 'episode' %}Create an episode{% else %}Add reusable media{% endif %}{% if row.file.name %} · {{ row.file.name }}{% endif %}</p>
             {% if row.destination and row.file.path %}<p>{% if row.encoding_mode == 'needs_encoding' %}Encode, check and transfer{% else %}Check and transfer{% endif %} to <strong>{{ row.destination }}</strong> after confirmation.</p>{% else %}<p>No preparation or transfer will start.</p>{% endif %}
             {% if row.cycle %}
               <h3>Scheduled showings{% if link_media %} using {{ row.file.name }}{% endif %}</h3>
@@ -59,18 +65,26 @@
         {% if not first_date %}<p>No showings will be added.</p>{% endif %}
         <form method="post" data-confirm-media>{% csrf_token %}{% include "originating_station_field.html" %}
           <input type="hidden" name="revision" value="{{ draft.revision }}">
-          <button class="primary" name="action" value="confirm" type="submit">{% if first_date and has_target %}Save, schedule and start preparation{% elif first_date %}Save and schedule{% elif has_target %}Save media and start preparation{% else %}Save media{% endif %}</button>
+          <button class="primary" name="action" value="confirm" type="submit">{% if draft_context.attachment %}Attach file{% elif first_date and has_target %}Save, schedule and start preparation{% elif first_date %}Save and schedule{% elif has_target %}Save media and start preparation{% else %}Save media{% endif %}</button>
         </form>
       </section>
       <details data-edit-media><summary>Edit choices</summary>
     {% endif %}
     {% if rows %}
-      <form method="post" id="connected-intake-review-form">{% csrf_token %}{% include "originating_station_field.html" %}
+      <form method="post" action="{% url 'connected-intake-draft' draft.token %}" id="connected-intake-review-form">{% csrf_token %}{% include "originating_station_field.html" %}
         <input type="hidden" name="revision" value="{{ draft.revision }}">
         {% for row in rows %}
-          <fieldset class="list-card" data-file-row data-row-index="{{ forloop.counter }}">
+          <fieldset class="list-card" tabindex="-1" id="{% if reviewing %}edit-{% endif %}file-{{ forloop.counter }}" data-file-row data-row-index="{{ forloop.counter }}">
             <legend>{{ row.file.name|default:'Reusable media' }}</legend>
-            {% if row.matched_media %}
+            {% if row.replacement %}
+              <p>New version of {{ row.replacement.asset.name }} · {{ row.replacement.asset.version }}. Existing showings stay unchanged.</p>
+              <input type="hidden" name="kind_{{ forloop.counter }}" value="reusable">
+              <input type="hidden" name="asset_name_{{ forloop.counter }}" value="{{ row.replacement.asset.name }}">
+            {% elif row.attachment %}
+              <p>Attach this file to {{ row.attachment.name }} · {{ row.attachment.version }}.</p>
+              <input type="hidden" name="kind_{{ forloop.counter }}" value="reusable">
+              <input type="hidden" name="asset_name_{{ forloop.counter }}" value="{{ row.attachment.name }}">
+            {% elif row.matched_media %}
               <div class="match-notice">
                 <strong>Existing media found</strong>
                 <p>This file path is already in the catalog for {% if row.matched_media.episode_id %}{{ row.matched_media.show_title }} · {{ row.matched_media.episode_title }}{% else %}{{ row.matched_media.asset_name }}{% endif %} · {{ row.matched_media.version }}.</p>
@@ -90,7 +104,7 @@
                 </select>
               </label>
             {% else %}<input type="hidden" name="kind_{{ forloop.counter }}" value="reusable">{% endif %}
-            {% if row.file.path and not row.matched_media or row.matched_media.episode_id %}
+            {% if not row.attachment and not row.replacement and row.file.path and not row.matched_media or row.matched_media.episode_id %}
               <div data-episode-fields>
                 {% if not row.matched_media %}
                   <div class="media-fields">
@@ -107,6 +121,16 @@
                       </select>
                     </label>
                   </div>
+                  <details class="inline-setup" data-create-show{% if not shows or row.invalid_setup == 'show' %} open{% endif %}>
+                    <summary>Create a show</summary>
+                    {{ row.show_form.non_field_errors }}
+                    <div class="media-fields">
+                      {% for field in row.show_form %}<label>{{ field.label }} {{ field }}{{ field.errors }}</label>{% endfor %}
+                    </div>
+                    <p class="helptext">Use a short code such as Harbor for Harbor Hour. You can add other details in Library later.</p>
+                    <button name="setup" value="show:{{ forloop.counter }}" formnovalidate>Create and select show</button>
+                    <button name="setup" value="cancel:{{ forloop.counter }}" formnovalidate>Cancel</button>
+                  </details>
                   {% if row.show_suggested %}<p class="helptext" data-show-hint>Show suggested from the filename. Check the show and episode before saving.</p>{% endif %}
                   <div class="media-fields" data-new-episode>
                     <label>Episode title <input name="episode_title_{{ forloop.counter }}" maxlength="160" value="{{ row.metadata.episode_title|default_if_none:'' }}"></label>
@@ -121,13 +145,25 @@
                     </select>
                   </label>
                   <p class="helptext" data-premiere-help role="status">Choosing a date also fills the show’s repeat slots until the next premiere. Times are Eastern.</p>
-                  <a data-add-slot href="{% url 'slot-create' %}" hidden>Set up a premiere time</a>
+                  <details class="inline-setup" data-add-slot{% if not row.show_name %} hidden{% endif %}{% if row.invalid_setup == 'premiere' or row.invalid_setup == 'repeat' %} open{% endif %}>
+                    <summary>{% if row.premiere_candidates %}Add a weekly repeat{% else %}Set up a premiere time{% endif %}</summary>
+                    {{ row.time_form.non_field_errors }}
+                    <div class="media-fields">
+                      {% for field in row.time_form %}<label{% if field.name == 'minutes' %} data-duration{% endif %}>{{ field.label }} {{ field }}{{ field.errors }}</label>{% endfor %}
+                    </div>
+                    <p data-inherited-length class="helptext"></p>
+                    <p class="helptext">This saves a regular weekly time for the show. The episode is scheduled only when you confirm it.</p>
+                    <button data-save-slot name="setup" value="{% if row.premiere_candidates %}repeat{% else %}premiere{% endif %}:{{ forloop.counter }}" formnovalidate>Save weekly time</button>
+                    <button name="setup" value="cancel:{{ forloop.counter }}" formnovalidate>Cancel</button>
+                  </details>
                 </div>
               </div>
             {% endif %}
-            {% if not row.matched_media %}<div data-reusable-fields><label>Reusable media name <input name="asset_name_{{ forloop.counter }}" maxlength="255" value="{% firstof row.metadata.asset_name row.file.name '' %}"></label></div>{% endif %}
+            {% if not row.matched_media and not row.attachment and not row.replacement %}<div data-reusable-fields><label>Reusable media name <input name="asset_name_{{ forloop.counter }}" maxlength="255" value="{% firstof row.metadata.asset_name row.file.name '' %}"></label></div>{% endif %}
             {% if row.file.path %}
-              {% if targets %}
+              {% if row.attachment %}
+                <p>The catalog name and version stay with this item. Preparation can be started from its Library row after saving.</p>
+              {% elif targets %}
                 <div class="media-fields">
                   <label>Prepare for
                     <select name="target_id_{{ forloop.counter }}" data-target>
@@ -149,12 +185,13 @@
                     <option value="already_encoded"{% if row.encoding_mode == 'already_encoded' %} selected{% endif %}>Already encoded</option>
                   </select>
                 </label>
-                <p class="helptext">You can save and schedule now. <a href="{{ setup_url }}">Set up a destination</a> to prepare media.</p>{% endif %}
+                <p class="helptext">You can save and schedule now. <button formnovalidate class="link-action" name="setup" value="destination:{{ forloop.counter }}">Set up a destination</button> to prepare media.</p>{% endif %}
               <details><summary>File details</summary><p>{{ row.file.path }} · {{ row.file.size|filesizeformat }}{% if row.file.runtime_seconds %} · {{ row.file.runtime_seconds }} seconds{% endif %}</p></details>
             {% endif %}
           </fieldset>
         {% endfor %}
         <button class="primary" name="action" value="resolve" type="submit">Review before saving</button>
+        <button formnovalidate name="setup" value="resume:1">Save draft and return to Work</button>
         <details class="advanced">
           <summary>Remove an item from this draft</summary>
           <p>Files and catalog records stay unchanged. You can add a replacement file below.</p>
@@ -165,18 +202,42 @@
       </form>
     {% endif %}
     {% if reviewing %}</details>{% endif %}
-    <details class="advanced"{% if not rows or pending_paths_text %} open{% endif %}>
+    {% if draft_context.replacement %}
+      {% with replacement=draft_context.replacement %}
+        {% if not rows %}
+          <form method="post" class="list-card">{% csrf_token %}{% include "originating_station_field.html" %}
+            <input type="hidden" name="revision" value="{{ draft.revision }}">
+            <input type="hidden" name="paths" value="{{ replacement.path }}">
+            <p>New version of <strong>{{ replacement.asset.name }}</strong> · {{ replacement.path }}</p>
+            <button name="action" value="inspect">Retry file check</button>
+          </form>
+        {% endif %}
+        <p><a href="{% url 'library' %}?view=reusable#locate-asset-{{ replacement.asset.id }}">Review file location in Library</a></p>
+      {% endwith %}
+    {% elif not draft_context.attachment or not rows %}<details class="advanced"{% if not rows or pending_paths_text %} open{% endif %}>
       <summary>{% if rows %}Add more files or retry a path{% else %}Retry file selection{% endif %}</summary>
-      <form method="post" id="connected-intake-form" data-picker="{{ browse_url }}">{% csrf_token %}{% include "originating_station_field.html" %}
+      <form method="post" id="connected-intake-form" data-picker="{{ browse_url }}"{% if draft_context.attachment %} data-single-file{% endif %}>{% csrf_token %}{% include "originating_station_field.html" %}
         <input type="hidden" name="revision" value="{{ draft.revision }}">
         {% if draft_context.show %}<p>Show context: {{ draft_context.show.title }}{% if draft_context.episode %} · {{ draft_context.episode.title }}{% endif %}</p>{% endif %}
-        <p><button type="button" data-choose-files>Choose files in Finder</button> <span data-picker-status role="status"></span></p>
-        <label>Local file paths <textarea name="paths" rows="3" placeholder="One absolute local path per line">{{ pending_paths_text }}</textarea></label>
-        <button name="action" value="inspect" type="submit">Check files</button>
+        <p><button type="button" data-choose-files>{% if draft_context.attachment %}Choose file in Finder{% else %}Choose files in Finder{% endif %}</button> <span data-picker-status role="status"></span></p>
+        <label>{% if draft_context.attachment %}Local file path{% else %}Local file paths{% endif %}<textarea name="paths"{% if rows %} form="connected-intake-review-form"{% endif %} rows="3" placeholder="One absolute local path per line">{{ pending_paths_text }}</textarea></label>
+        {% if rows %}<button type="submit" name="setup" value="add:1" formnovalidate form="connected-intake-review-form">Save edits and check files</button>{% else %}<button name="action" value="inspect" type="submit">{% if draft_context.attachment %}Check file{% else %}Check files{% endif %}</button>{% endif %}
       </form>
-    </details>
+    </details>{% endif %}
+    {% if draft_context.attachment %}<p><a href="{% url 'library' %}?view=reusable#asset-{{ draft_context.attachment.id }}">Back to reusable media</a></p>{% endif %}
+  {% endif %}
+  {% if not complete %}
+  <details class="discard-draft">
+    <summary>Discard draft</summary>
+    <p>Remove this draft from Work? Files, saved shows and weekly times will stay in place.</p>
+    <form method="post">{% csrf_token %}{% include "originating_station_field.html" %}
+      <input type="hidden" name="revision" value="{{ draft.revision }}">
+      <button class="danger" name="action" value="discard">Discard this draft</button>
+    </form>
+  </details>
   {% endif %}
 </div>
 <script src="{% static 'connected_intake.js' %}" defer></script>
+{{ show_lengths|json_script:"intake-lengths" }}
 {{ premiere_choices|json_script:"connected-intake-premiere-choices" }}
 {% endblock %}

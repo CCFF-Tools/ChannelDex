@@ -121,7 +121,10 @@ class SetupAndContentWorkflowTests(TestCase):
         show = Show.objects.create(station=station, title="Street Talk", code="street-talk")
         episode = Episode.objects.create(show=show, title="Episode 1")
         response = Client().get(f"/episodes/{episode.pk}/")
-        self.assertContains(response, f"/shows/{show.pk}/premieres/?episode_ids={episode.pk}")
+        self.assertContains(response, f"/slots/new/?show={show.pk}&amp;episode={episode.pk}")
+        setup = Client().get(f"/slots/new/?show={show.pk}&episode={episode.pk}")
+        self.assertTrue(setup.context["form"].initial["is_premiere"])
+        self.assertEqual(setup.context["cancel_url"], f"/episodes/{episode.pk}/")
         self.assertNotContains(response, f"/occurrences/new/?show={show.pk}&amp;episode={episode.pk}")
 
     def test_show_catalog_and_scheduled_occurrences_link_to_editing_and_episode(self):
